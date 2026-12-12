@@ -19,7 +19,7 @@ class ValidationError(ValueError):
 
 def validate_id(identifier: int, field_name: str = "id") -> int:
     """Validate that an ID is a positive integer."""
-    if not isinstance(identifier, int) or identifier <= 0:
+    if isinstance(identifier, bool) or not isinstance(identifier, int) or identifier <= 0:
         raise ValidationError(f"{field_name} must be a positive integer greater than 0.")
     return identifier
 
@@ -84,7 +84,11 @@ def validate_query(query: str) -> str:
 
 def validate_due_date(due_date: Optional[str]) -> Optional[str]:
     """Validate due date format (YYYY-MM-DD or ISO 8601)."""
-    if due_date is None or (isinstance(due_date, str) and not due_date.strip()):
+    if due_date is None:
+        return None
+    if not isinstance(due_date, str):
+        raise ValidationError("Due date must be a string in YYYY-MM-DD or ISO 8601 format.")
+    if not due_date.strip():
         return None
     cleaned = due_date.strip()
 
@@ -112,7 +116,7 @@ def validate_limit(limit: Optional[int], default: int = 20) -> int:
     """Validate result limit parameter."""
     if limit is None:
         return default
-    if not isinstance(limit, int) or limit < 1:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValidationError("Limit must be an integer greater than or equal to 1.")
     if limit > MAX_QUERY_LIMIT:
         raise ValidationError(f"Limit exceeds maximum allowed value of {MAX_QUERY_LIMIT}.")

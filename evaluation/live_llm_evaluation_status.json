@@ -1,0 +1,6 @@
+{
+  "mode": "live_ai",
+  "status": "PENDING_CREDENTIALS",
+  "reason": "No LLM API key or local Ollama endpoint configured in environment. Live LLM evaluation was not executed and no synthetic metrics were generated.",
+  "dataset_total_cases": 60
+}

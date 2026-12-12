@@ -2,11 +2,17 @@
 
 Provides Model Context Protocol (MCP) tools for an AI client to manage tasks
 and projects stored in a local SQLite database.
+
+Trust boundary: This standalone stdio MCP server executes domain operations on
+behalf of a trusted local MCP host/client. Application-level confirmation for
+write operations is enforced by the FastAPI Bridge layer rather than the raw
+stdio server process.
 """
 
+import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -18,6 +24,8 @@ try:
     from mcp.server.mcpserver import MCPServer
 except ImportError:
     from mcp.server.fastmcp import FastMCP as MCPServer
+
+from mcp.types import CallToolResult, TextContent
 
 from config import DB_PATH, logger
 from src.database import (
@@ -39,13 +47,58 @@ from src.tools import (
 from src.validation import ValidationError
 
 
+def _success_result(payload: Dict[str, Any]) -> CallToolResult:
+    """Build a standardized MCP success CallToolResult with structured JSON text."""
+    data = {"success": True, **payload}
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(data, indent=2))],
+        is_error=False,
+    )
+
+
+def _error_result(error_type: str, message: str) -> CallToolResult:
+    """Build a standardized MCP error CallToolResult with is_error=True."""
+    data = {
+        "success": False,
+        "error_type": error_type,
+        "error": message,
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(data, indent=2))],
+        is_error=True,
+    )
+
+
+def _execute_tool(
+    tool_name: str,
+    handler: Callable[[], Dict[str, Any]],
+    db_error_message: str,
+) -> CallToolResult:
+    """Execute a tool handler and map exceptions to MCP error envelopes."""
+    try:
+        return _success_result(handler())
+    except ValidationError as exc:
+        return _error_result("validation_error", str(exc))
+    except (TaskNotFoundError, ProjectNotFoundError) as exc:
+        return _error_result("not_found", str(exc))
+    except DatabaseError as exc:
+        logger.error(f"Database error in {tool_name}: {exc}")
+        return _error_result("database_error", db_error_message)
+    except Exception as exc:
+        logger.exception(f"Unexpected error in {tool_name}: {exc}")
+        return _error_result("internal_error", "An unexpected error occurred.")
+
+
 def create_server(database_path: Optional[Path] = None) -> MCPServer:
-    """Create and configure the MCP server instance with all tools registered."""
+    """Create and configure the MCP server instance with all 8 tools registered."""
     target_db = database_path or DB_PATH
 
     server = MCPServer(
         name="mcp-sqlite-server",
-        instructions="MCP server providing structured tools to query and manage tasks and projects in a local SQLite database.",
+        instructions=(
+            "MCP server providing 8 structured tools to query and manage tasks and projects "
+            "in a local SQLite database using Pydantic validation and parameterized SQL."
+        ),
     )
 
     @server.tool(
@@ -59,50 +112,30 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
         status: Optional[str] = None,
         priority: Optional[str] = None,
         limit: int = 20,
-    ) -> Dict[str, Any]:
-        """List tasks with optional status and priority filtering.
-
-        Args:
-            status: Filter by status ('pending', 'in_progress', 'completed').
-            priority: Filter by priority ('low', 'medium', 'high', 'urgent').
-            limit: Maximum tasks to return (1-100, default 20).
-        """
-        try:
-            return list_tasks_tool(
+    ) -> CallToolResult:
+        """List tasks with optional status and priority filtering."""
+        return _execute_tool(
+            "list_tasks",
+            lambda: list_tasks_tool(
                 status=status,
                 priority=priority,
                 limit=limit,
                 db_path=target_db,
-            )
-        except ValidationError as exc:
-            return {"success": False, "error": str(exc)}
-        except DatabaseError as exc:
-            logger.error(f"Database error in list_tasks: {exc}")
-            return {"success": False, "error": "Database error retrieving tasks."}
-        except Exception as exc:
-            logger.exception(f"Unexpected error in list_tasks: {exc}")
-            return {"success": False, "error": "An unexpected error occurred."}
+            ),
+            "Database error retrieving tasks.",
+        )
 
     @server.tool(
         name="get_task",
         description="Retrieve complete details for a specific task using its unique integer ID.",
     )
-    def get_task(task_id: int) -> Dict[str, Any]:
-        """Get task by ID.
-
-        Args:
-            task_id: The positive integer ID of the task.
-        """
-        try:
-            return get_task_tool(task_id=task_id, db_path=target_db)
-        except (ValidationError, TaskNotFoundError) as exc:
-            return {"success": False, "error": str(exc)}
-        except DatabaseError as exc:
-            logger.error(f"Database error in get_task: {exc}")
-            return {"success": False, "error": "Database error retrieving task."}
-        except Exception as exc:
-            logger.exception(f"Unexpected error in get_task: {exc}")
-            return {"success": False, "error": "An unexpected error occurred."}
+    def get_task(task_id: int) -> CallToolResult:
+        """Get task by ID."""
+        return _execute_tool(
+            "get_task",
+            lambda: get_task_tool(task_id=task_id, db_path=target_db),
+            "Database error retrieving task.",
+        )
 
     @server.tool(
         name="search_tasks",
@@ -111,59 +144,37 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
             "Safe against SQL injection."
         ),
     )
-    def search_tasks(query: str, limit: int = 10) -> Dict[str, Any]:
-        """Search tasks by title and description.
-
-        Args:
-            query: Non-empty search string (1-100 characters).
-            limit: Maximum results to return (1-100, default 10).
-        """
-        try:
-            return search_tasks_tool(query=query, limit=limit, db_path=target_db)
-        except ValidationError as exc:
-            return {"success": False, "error": str(exc)}
-        except DatabaseError as exc:
-            logger.error(f"Database error in search_tasks: {exc}")
-            return {"success": False, "error": "Database error searching tasks."}
-        except Exception as exc:
-            logger.exception(f"Unexpected error in search_tasks: {exc}")
-            return {"success": False, "error": "An unexpected error occurred."}
+    def search_tasks(query: str, limit: int = 10) -> CallToolResult:
+        """Search tasks by title and description."""
+        return _execute_tool(
+            "search_tasks",
+            lambda: search_tasks_tool(query=query, limit=limit, db_path=target_db),
+            "Database error searching tasks.",
+        )
 
     @server.tool(
         name="list_projects",
         description="List all available projects along with their description, creation date, and number of associated tasks.",
     )
-    def list_projects() -> Dict[str, Any]:
+    def list_projects() -> CallToolResult:
         """List all projects with task counts."""
-        try:
-            return list_projects_tool(db_path=target_db)
-        except DatabaseError as exc:
-            logger.error(f"Database error in list_projects: {exc}")
-            return {"success": False, "error": "Database error retrieving projects."}
-        except Exception as exc:
-            logger.exception(f"Unexpected error in list_projects: {exc}")
-            return {"success": False, "error": "An unexpected error occurred."}
+        return _execute_tool(
+            "list_projects",
+            lambda: list_projects_tool(db_path=target_db),
+            "Database error retrieving projects.",
+        )
 
     @server.tool(
         name="get_project_tasks",
         description="Retrieve all tasks assigned to a specific project by project ID.",
     )
-    def get_project_tasks(project_id: int) -> Dict[str, Any]:
-        """Get tasks for a specific project.
-
-        Args:
-            project_id: Positive integer ID of the project.
-        """
-        try:
-            return get_project_tasks_tool(project_id=project_id, db_path=target_db)
-        except (ValidationError, ProjectNotFoundError) as exc:
-            return {"success": False, "error": str(exc)}
-        except DatabaseError as exc:
-            logger.error(f"Database error in get_project_tasks: {exc}")
-            return {"success": False, "error": "Database error retrieving project tasks."}
-        except Exception as exc:
-            logger.exception(f"Unexpected error in get_project_tasks: {exc}")
-            return {"success": False, "error": "An unexpected error occurred."}
+    def get_project_tasks(project_id: int) -> CallToolResult:
+        """Get tasks for a specific project."""
+        return _execute_tool(
+            "get_project_tasks",
+            lambda: get_project_tasks_tool(project_id=project_id, db_path=target_db),
+            "Database error retrieving project tasks.",
+        )
 
     @server.tool(
         name="create_task",
@@ -178,59 +189,36 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
         priority: str = "medium",
         due_date: Optional[str] = None,
         project_id: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """Create a new task.
-
-        Args:
-            title: Title of the task (1-200 characters).
-            description: Detailed description (up to 2000 characters).
-            priority: Priority level ('low', 'medium', 'high', 'urgent'). Default is 'medium'.
-            due_date: Optional due date in YYYY-MM-DD or ISO 8601 format.
-            project_id: Optional project ID to link to this task.
-        """
-        try:
-            return create_task_tool(
+    ) -> CallToolResult:
+        """Create a new task."""
+        return _execute_tool(
+            "create_task",
+            lambda: create_task_tool(
                 title=title,
                 description=description,
                 priority=priority,
                 due_date=due_date,
                 project_id=project_id,
                 db_path=target_db,
-            )
-        except (ValidationError, ProjectNotFoundError) as exc:
-            return {"success": False, "error": str(exc)}
-        except DatabaseError as exc:
-            logger.error(f"Database error in create_task: {exc}")
-            return {"success": False, "error": "Database error creating task."}
-        except Exception as exc:
-            logger.exception(f"Unexpected error in create_task: {exc}")
-            return {"success": False, "error": "An unexpected error occurred."}
+            ),
+            "Database error creating task.",
+        )
 
     @server.tool(
         name="update_task_status",
         description="Update the status of an existing task to 'pending', 'in_progress', or 'completed'.",
     )
-    def update_task_status(task_id: int, status: str) -> Dict[str, Any]:
-        """Update a task's status.
-
-        Args:
-            task_id: Positive integer ID of the task.
-            status: New status ('pending', 'in_progress', 'completed').
-        """
-        try:
-            return update_task_status_tool(
+    def update_task_status(task_id: int, status: str) -> CallToolResult:
+        """Update a task's status."""
+        return _execute_tool(
+            "update_task_status",
+            lambda: update_task_status_tool(
                 task_id=task_id,
                 status=status,
                 db_path=target_db,
-            )
-        except (ValidationError, TaskNotFoundError) as exc:
-            return {"success": False, "error": str(exc)}
-        except DatabaseError as exc:
-            logger.error(f"Database error in update_task_status: {exc}")
-            return {"success": False, "error": "Database error updating task status."}
-        except Exception as exc:
-            logger.exception(f"Unexpected error in update_task_status: {exc}")
-            return {"success": False, "error": "An unexpected error occurred."}
+            ),
+            "Database error updating task status.",
+        )
 
     @server.tool(
         name="get_task_summary",
@@ -239,16 +227,13 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
             "breakdown by status, breakdown by priority, and overdue task count."
         ),
     )
-    def get_task_summary() -> Dict[str, Any]:
+    def get_task_summary() -> CallToolResult:
         """Retrieve task summary metrics."""
-        try:
-            return get_task_summary_tool(db_path=target_db)
-        except DatabaseError as exc:
-            logger.error(f"Database error in get_task_summary: {exc}")
-            return {"success": False, "error": "Database error computing task summary."}
-        except Exception as exc:
-            logger.exception(f"Unexpected error in get_task_summary: {exc}")
-            return {"success": False, "error": "An unexpected error occurred."}
+        return _execute_tool(
+            "get_task_summary",
+            lambda: get_task_summary_tool(db_path=target_db),
+            "Database error computing task summary.",
+        )
 
     return server
 

@@ -1,0 +1,79 @@
+[
+  {
+    "scenario": "0. Built React Frontend Served by FastAPI",
+    "status": "PASS",
+    "http_status": 200,
+    "detail": "React index.html served cleanly"
+  },
+  {
+    "scenario": "1. Read-Only Request (Offline -> MCP -> SQLite)",
+    "input": "Show all pending tasks",
+    "selected_tools": [
+      "list_tasks"
+    ],
+    "status": "PASS",
+    "detail": "Returned 5 pending tasks"
+  },
+  {
+    "scenario": "2. Task Creation With Mandatory Approval & Replay Prevention",
+    "input": "Create task 'E2E Verified Task' priority urgent",
+    "selected_tools": [
+      "create_task"
+    ],
+    "db_counts": {
+      "before": 9,
+      "while_pending": 9,
+      "after_approve": 10
+    },
+    "replay_http_status": 409,
+    "status": "PASS"
+  },
+  {
+    "scenario": "3. Multi-Step Orchestration Across Approval Resume (HTTP LLM Sim)",
+    "selected_tools": [
+      "create_task",
+      "get_task_summary"
+    ],
+    "status": "PASS",
+    "detail": "Created E2E Multi-Step Task after approval and retrieved updated task summary."
+  },
+  {
+    "scenario": "4. Rejected Invalid / SQL Injection Request",
+    "input": "DROP TABLE tasks;",
+    "status": "PASS",
+    "detail": "This request cannot be fulfilled with the 8 registered task/project MCP tools (arbitrary SQL execution, deletion, and unapproved writes are not supported)."
+  },
+  {
+    "scenario": "5. Protected Write Rejection Preserves Database State",
+    "selected_tools": [
+      "update_task_status"
+    ],
+    "task_1_status_before_after": [
+      "completed",
+      "completed"
+    ],
+    "status": "PASS"
+  },
+  {
+    "scenario": "6. Missing Record / MCP is_error=True Propagation",
+    "selected_tools": [
+      "get_task"
+    ],
+    "status": "PASS",
+    "error_type": "not_found"
+  },
+  {
+    "scenario": "7. LLM Provider Failure Handled Without Silent Fallback",
+    "status": "PASS",
+    "mode_returned": "live_ai",
+    "detail": "LLM Provider Error: LLM API error (502): {\"error\": {\"message\": \"Simulated upstream LLM 502 error\"}}"
+  },
+  {
+    "scenario": "8. Corrupt Database Error Masking & MCP isError=True",
+    "selected_tools": [
+      "list_tasks"
+    ],
+    "status": "PASS",
+    "detail": "Database error retrieving tasks."
+  }
+]

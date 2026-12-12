@@ -1,0 +1,19 @@
+services:
+  mcp-playground:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mcp-playground-platform
+    ports:
+      - "8000:8000"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - DEFAULT_EXECUTION_MODE=offline
+      - LLM_PROVIDER=openai
+      - LLM_MODEL=gpt-4o-mini
+      # - LLM_API_KEY=sk-... (optional, can also be configured via Web UI Settings)
+    volumes:
+      # Persist SQLite database across container restarts
+      - ./data:/app/data
+    restart: unless-stopped

@@ -149,11 +149,12 @@ class TestMCPProtocolIntegration:
 
     @pytest.mark.asyncio
     async def test_protocol_call_get_task_not_found(self, mcp_server):
-        """Invoke get_task with nonexistent ID and verify graceful error response."""
+        """Invoke get_task with nonexistent ID and verify MCP is_error=True response."""
         result = await mcp_server.call_tool("get_task", {"task_id": 99999})
-        assert not result.is_error
+        assert result.is_error is True
         data = json.loads(result.content[0].text)
         assert data["success"] is False
+        assert data["error_type"] == "not_found"
         assert "not found" in data["error"].lower()
 
     @pytest.mark.asyncio
@@ -185,7 +186,7 @@ class TestMCPProtocolIntegration:
 
     @pytest.mark.asyncio
     async def test_protocol_call_create_task_invalid_input(self, mcp_server):
-        """Invoke create_task with invalid priority and verify error."""
+        """Invoke create_task with invalid priority and verify MCP is_error=True response."""
         result = await mcp_server.call_tool(
             "create_task",
             {
@@ -193,9 +194,10 @@ class TestMCPProtocolIntegration:
                 "priority": "super-critical",
             },
         )
-        assert not result.is_error
+        assert result.is_error is True
         data = json.loads(result.content[0].text)
         assert data["success"] is False
+        assert data["error_type"] == "validation_error"
         assert "invalid priority" in data["error"].lower()
 
     @pytest.mark.asyncio

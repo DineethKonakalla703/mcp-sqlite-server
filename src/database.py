@@ -80,6 +80,7 @@ def get_db_connection(
     )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
     try:
         yield conn
     except Exception as exc:

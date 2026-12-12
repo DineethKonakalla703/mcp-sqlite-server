@@ -1,0 +1,17 @@
+.git/
+.venv/
+.pytest_cache/
+.coverage
+.env
+*.db
+!data/.gitkeep
+__pycache__/
+frontend/node_modules/
+frontend/dist/
+Interview-Preparation/
+resume_verification/
+final_mcp_verification/
+MCP_Evaluation_Results/
+MCP_*.md
+MCP_*.csv
+MCP_*.pdf
