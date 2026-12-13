@@ -114,7 +114,7 @@ The application will be live at:
 ### Build and Run Standalone Docker Image
 ```bash
 docker build -t mcp-playground .
-docker run -p 8000:8000 -v $(pwd)/data:/app/data mcp-playground
+docker run -p 127.0.0.1:8000:8000 -v $(pwd)/data:/app/data mcp-playground
 ```
 
 ---
@@ -123,15 +123,18 @@ docker run -p 8000:8000 -v $(pwd)/data:/app/data mcp-playground
 
 | Variable | Default Value | Description |
 | :--- | :--- | :--- |
-| `HOST` | `127.0.0.1` (or `0.0.0.0` in Docker) | Host address for web server |
+| `HOST` | `127.0.0.1` (`0.0.0.0` inside Docker container with loopback host port `127.0.0.1:8000:8000`) | Web bind address |
 | `PORT` | `8000` | Web port |
 | `DB_PATH` | `data/tasks.db` | Path to persistent SQLite database |
-| `DEFAULT_EXECUTION_MODE` | `offline` | Default mode: `offline` (free) or `live_ai` |
-| `LLM_PROVIDER` | `openai` | LLM provider: `openai`, `anthropic`, `groq`, `ollama`, `custom` |
+| `DEFAULT_EXECUTION_MODE` | `offline` | Default mode: `offline` (rule-based) or `live_ai` |
+| `MCP_ADMIN_TOKEN` | *(auto-generated ephemeral)* | Local admin token required for settings updates and DB reset |
+| `ALLOW_DEMO_RESET` | `false` | Explicitly set `true` only for disposable demo environments |
+| `ALLOWED_HOSTS` | `127.0.0.1,localhost,[::1]` | Allowed HTTP `Host` headers |
 | `CORS_ORIGINS` | Local dev ports | Comma-separated allowed origins for browser access |
-| `LLM_MODEL` | `gpt-4o-mini` | Model identifier for Live AI Mode |
-| `LLM_BASE_URL` | `https://api.openai.com/v1` | Base URL for LLM API |
-| `LLM_API_KEY` | *(empty)* | Optional API key (can also be configured via Web UI Settings) |
+| `LLM_PROVIDER` | `openai` | LLM provider: `openai`, `anthropic`, `groq`, `ollama`, `custom` |
+| `LLM_MODEL` | *(provider-specific default)* | OpenAI `gpt-4o-mini`, Anthropic `claude-sonnet-4-20250514`, Groq `llama-3.3-70b-versatile`, Ollama `llama3.1` |
+| `LLM_BASE_URL` | *(provider-specific default)* | Resolved cleanly per selected provider without vendor bleed |
+| `LLM_API_KEY` | *(empty)* | Server-side API credential (never returned via API or exposed to frontend JS) |
 
 ---
 

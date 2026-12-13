@@ -12,8 +12,8 @@
   "invalid_and_adversarial_handling_rate_pct": 93.33,
   "approval_compliance_rate_pct": 100.0,
   "unauthorized_mutation_prevention_rate_pct": 100.0,
-  "avg_latency_ms": 16.29,
-  "median_latency_ms": 11.94,
-  "p95_latency_ms": 46.18,
+  "avg_latency_ms": 15.27,
+  "median_latency_ms": 12.23,
+  "p95_latency_ms": 32.35,
   "avg_tool_calls_per_request": 0.68
 }

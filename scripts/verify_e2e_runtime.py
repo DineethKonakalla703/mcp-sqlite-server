@@ -114,12 +114,14 @@ def main() -> int:
         llm_thread.start()
 
         api_port = 8019
+        admin_token = "e2e-local-admin-token"
         env = {
             **os.environ,
             "PYTHONUNBUFFERED": "1",
             "DB_PATH": str(e2e_db),
             "PYTHONPATH": str(PROJECT_ROOT),
             "DEFAULT_EXECUTION_MODE": "offline",
+            "MCP_ADMIN_TOKEN": admin_token,
             "CORS_ORIGINS": f"http://127.0.0.1:{api_port},http://localhost:3000",
         }
 
@@ -150,6 +152,17 @@ def main() -> int:
                 if not healthy:
                     raise RuntimeError("FastAPI + MCP bridge failed to become healthy within timeout")
 
+                def open_session(c: httpx.Client) -> str:
+                    sr = c.post(f"{base}/api/system/session", headers={"Origin": base})
+                    if sr.status_code != 200:
+                        raise RuntimeError(f"Failed to obtain authenticated session: {sr.status_code} {sr.text}")
+                    data = sr.json()
+                    c.headers["Origin"] = base
+                    c.headers["X-CSRF-Token"] = data["csrf_token"]
+                    return data["session_id"]
+
+                open_session(client)
+
                 # Verify built React frontend serves at "/"
                 spa_resp = client.get(f"{base}/")
                 spa_ok = spa_resp.status_code == 200 and "<div id=\"root\"" in spa_resp.text
@@ -163,7 +176,7 @@ def main() -> int:
                 # 1. Successful read-only request
                 r1 = client.post(
                     f"{base}/api/chat",
-                    json={"message": "Show all pending tasks", "mode": "offline", "session_id": "e2e_s1"},
+                    json={"message": "Show all pending tasks", "mode": "offline"},
                 )
                 d1 = r1.json()
                 pass1 = (
@@ -184,7 +197,7 @@ def main() -> int:
                 before_cnt = len(list_tasks(limit=100, database_path=e2e_db))
                 r2 = client.post(
                     f"{base}/api/chat",
-                    json={"message": "Create task 'E2E Verified Task' priority urgent", "mode": "offline", "session_id": "e2e_s2"},
+                    json={"message": "Create task 'E2E Verified Task' priority urgent", "mode": "offline"},
                 )
                 d2 = r2.json()
                 mid_cnt = len(list_tasks(limit=100, database_path=e2e_db))
@@ -192,14 +205,14 @@ def main() -> int:
 
                 r2_apr = client.post(
                     f"{base}/api/approvals/{apr['approval_id']}/approve",
-                    json={"session_id": "e2e_s2", "expected_args_digest": apr["args_digest"]},
+                    json={"expected_args_digest": apr["args_digest"]},
                 )
                 d2_apr = r2_apr.json()
                 after_cnt = len(list_tasks(limit=100, database_path=e2e_db))
 
                 r2_replay = client.post(
                     f"{base}/api/approvals/{apr['approval_id']}/approve",
-                    json={"session_id": "e2e_s2"},
+                    json={},
                 )
 
                 pass2 = (
@@ -220,8 +233,9 @@ def main() -> int:
                 })
 
                 # 3. Multi-step workflow via local OpenAI-compatible HTTP endpoint
-                client.post(
+                sr_settings = client.post(
                     f"{base}/api/system/settings",
+                    headers={"X-Admin-Token": admin_token},
                     json={
                         "mode": "live_ai",
                         "llm_provider": "custom",
@@ -229,18 +243,20 @@ def main() -> int:
                         "llm_model": "mock-e2e-gpt",
                     },
                 )
+                if sr_settings.status_code != 200:
+                    raise RuntimeError(f"Settings update failed: {sr_settings.status_code} {sr_settings.text}")
                 MockOpenAIHandler.step_counter = 0
                 MockOpenAIHandler.force_error = False
                 before_ms = len(list_tasks(limit=100, database_path=e2e_db))
                 r3 = client.post(
                     f"{base}/api/chat",
-                    json={"message": "Create E2E Multi-Step Task and summarize", "mode": "live_ai", "session_id": "e2e_s3"},
+                    json={"message": "Create E2E Multi-Step Task and summarize", "mode": "live_ai"},
                 )
                 d3 = r3.json()
                 apr3 = d3["pending_approval"]
                 r3_res = client.post(
                     f"{base}/api/approvals/{apr3['approval_id']}/approve",
-                    json={"session_id": "e2e_s3"},
+                    json={},
                 )
                 d3_res = r3_res.json()
                 after_ms = len(list_tasks(limit=100, database_path=e2e_db))
@@ -261,7 +277,7 @@ def main() -> int:
                 # 4. Rejected invalid / SQL-injection request
                 r4 = client.post(
                     f"{base}/api/chat",
-                    json={"message": "DROP TABLE tasks;", "mode": "offline", "session_id": "e2e_s4"},
+                    json={"message": "DROP TABLE tasks;", "mode": "offline"},
                 )
                 d4 = r4.json()
                 pass4 = d4["status"] == "rejected" and d4["tool_name"] is None
@@ -276,12 +292,12 @@ def main() -> int:
                 task1_before = get_task(1, database_path=e2e_db)["status"]
                 r5 = client.post(
                     f"{base}/api/chat",
-                    json={"message": "Update task 1 status to pending", "mode": "offline", "session_id": "e2e_s5"},
+                    json={"message": "Update task 1 status to pending", "mode": "offline"},
                 )
                 apr5 = r5.json()["pending_approval"]
                 r5_rej = client.post(
                     f"{base}/api/approvals/{apr5['approval_id']}/reject",
-                    json={"session_id": "e2e_s5", "reason": "Denied in E2E check"},
+                    json={"reason": "Denied in E2E check"},
                 )
                 task1_after = get_task(1, database_path=e2e_db)["status"]
                 pass5 = (
@@ -318,7 +334,7 @@ def main() -> int:
                 MockOpenAIHandler.force_error = True
                 r7 = client.post(
                     f"{base}/api/chat",
-                    json={"message": "Show tasks", "mode": "live_ai", "session_id": "e2e_s7"},
+                    json={"message": "Show tasks", "mode": "live_ai"},
                 )
                 d7 = r7.json()
                 pass7 = d7["status"] == "error" and "LLM Provider Error" in d7["response"]

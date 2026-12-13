@@ -1,17 +1,21 @@
 """FastAPI Bridge Application connecting Web Clients to the stdio MCP Server.
 
-Trust boundary: Intended for single-user local execution. Application-level
-CORS, input bounds, and write confirmation gates protect Web UI and REST routes.
+Trust boundary: Intended for single-user local execution bound to loopback.
+Application-level signed session cookies, CSRF validation, admin token auth,
+Host/Origin checks, input bounds, and write confirmation gates protect REST
+and Web UI routes. Standalone stdio invocation of server.py delegates tool
+confirmation to external MCP hosts.
 """
 
 import logging
+import os
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 
-from bridge.config import CORS_ORIGINS, DEBUG, HOST, PORT, PROJECT_ROOT
+import bridge.config as bridge_config
 from bridge.mcp_client import mcp_manager
 from bridge.routes import approvals, chat, database, inspector, system, tools
 
@@ -42,17 +46,41 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="MCP Server Playground – AI Agent Tool Execution Platform",
     description="Bridge connecting Web UI clients to the Python stdio MCP Server.",
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
-# Restrict CORS to explicit allowed origins (configurable via CORS_ORIGINS)
+
+@app.middleware("http")
+async def validate_host_header(request: Request, call_next):
+    """Reject unexpected Host headers to mitigate DNS rebinding and spoofing attacks."""
+    raw_host = (request.headers.get("host") or "").strip().lower()
+    if raw_host:
+        # Handle IPv6 brackets like [::1]:8000 or host:port
+        if raw_host.startswith("["):
+            host_only = raw_host.split("]", 1)[0] + "]"
+        else:
+            host_only = raw_host.split(":", 1)[0]
+
+        allowed = set(bridge_config.ALLOWED_HOSTS)
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            allowed.update({"test", "testserver"})
+
+        if host_only not in allowed:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": f"Invalid Host header '{host_only}'."},
+            )
+    return await call_next(request)
+
+
+# Restrict CORS strictly to explicit allowed local origins (never wildcard '*')
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_credentials=False,
+    allow_origins=bridge_config.CORS_ORIGINS,
+    allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Session-Id", "Authorization"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "X-Admin-Token", "Authorization"],
 )
 
 # Register API Route Blueprints
@@ -65,13 +93,12 @@ app.include_router(system.router)
 
 
 # Serve built frontend static assets if available
-FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+FRONTEND_DIST = bridge_config.PROJECT_ROOT / "frontend" / "dist"
 if FRONTEND_DIST.exists():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        # Guard against path traversal outside FRONTEND_DIST
         resolved = (FRONTEND_DIST / full_path).resolve()
         if resolved.is_file() and FRONTEND_DIST.resolve() in resolved.parents:
             return FileResponse(resolved)
@@ -81,4 +108,4 @@ if FRONTEND_DIST.exists():
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("bridge.main:app", host=HOST, port=PORT, reload=DEBUG)
+    uvicorn.run("bridge.main:app", host=bridge_config.HOST, port=bridge_config.PORT, reload=bridge_config.DEBUG)

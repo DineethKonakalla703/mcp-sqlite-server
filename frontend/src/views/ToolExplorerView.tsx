@@ -8,13 +8,23 @@ import {
   Terminal,
   XCircle,
 } from 'lucide-react'
-import { ExecutionRecord, MCPTool, PendingApproval } from '../types'
+import { ExecutionRecord, MCPTool, PendingApproval, SchemaProperty } from '../types'
 import { approvePendingWrite, executeToolManual, rejectPendingWrite } from '../api'
 
 interface ToolExplorerViewProps {
   tools: MCPTool[]
   onInspectExecution: (exec: ExecutionRecord) => void
   onToolExecuted: () => void
+}
+
+function resolveSchemaType(schema?: SchemaProperty): string {
+  if (!schema) return 'string'
+  if (schema.type) return schema.type
+  if (Array.isArray(schema.anyOf)) {
+    const nonNull = schema.anyOf.find((entry) => entry.type && entry.type !== 'null')
+    if (nonNull?.type) return nonNull.type
+  }
+  return 'string'
 }
 
 export const ToolExplorerView: React.FC<ToolExplorerViewProps> = ({
@@ -59,7 +69,8 @@ export const ToolExplorerView: React.FC<ToolExplorerViewProps> = ({
     for (const [key, prop] of Object.entries(props)) {
       const val = formValues[key]
       if (val !== undefined && val !== '') {
-        if (prop.type === 'integer' || prop.type === 'number') {
+        const resolvedType = resolveSchemaType(prop)
+        if (resolvedType === 'integer' || resolvedType === 'number') {
           const num = Number(val)
           if (!isNaN(num)) cleanedArgs[key] = num
         } else {
@@ -113,7 +124,7 @@ export const ToolExplorerView: React.FC<ToolExplorerViewProps> = ({
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 h-[calc(100vh-8.5rem)]">
-      {/* Tool Sidebar List (4 cols) */}
+      {/* Tool Sidebar List */}
       <div className="lg:col-span-4 bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col overflow-hidden shadow-xl">
         <div className="pb-3 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center space-x-2">
@@ -166,11 +177,10 @@ export const ToolExplorerView: React.FC<ToolExplorerViewProps> = ({
         </div>
       </div>
 
-      {/* Main Execution Workspace (8 cols) */}
+      {/* Main Execution Workspace */}
       <div className="lg:col-span-8 bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col overflow-hidden shadow-xl">
         {selectedTool && (
           <div className="flex-1 flex flex-col overflow-y-auto space-y-5 pr-1">
-            {/* Tool Header */}
             <div className="border-b border-slate-800 pb-4">
               <div className="flex items-center justify-between">
                 <h2 className="text-base font-bold font-mono text-white flex items-center space-x-2">
@@ -193,7 +203,7 @@ export const ToolExplorerView: React.FC<ToolExplorerViewProps> = ({
             {/* Parameter Input Form */}
             <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-4">
               <div className="text-xs font-semibold text-slate-300 flex items-center justify-between">
-                <span>Input Parameters (JSON Schema)</span>
+                <span>Input Parameters (MCP JSON Schema)</span>
                 <span className="text-[10px] text-slate-500 font-mono">
                   {Object.keys(properties).length} parameters
                 </span>
@@ -207,22 +217,29 @@ export const ToolExplorerView: React.FC<ToolExplorerViewProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {Object.entries(properties).map(([fieldName, fieldSchema]) => {
                     const isRequired = requiredFields.includes(fieldName)
+                    const resolvedType = resolveSchemaType(fieldSchema)
                     const val = formValues[fieldName] ?? ''
 
                     return (
                       <div key={fieldName} className="space-y-1">
-                        <label className="flex items-center justify-between text-[11px] font-mono">
+                        <label
+                          htmlFor={`param-${selectedTool.name}-${fieldName}`}
+                          className="flex items-center justify-between text-[11px] font-mono"
+                        >
                           <span className="text-slate-300 font-medium">
                             {fieldName}
                             {isRequired && <span className="text-rose-400 ml-1">*</span>}
                           </span>
                           <span className="text-slate-500 text-[10px]">
-                            {fieldSchema.type}
+                            {resolvedType}
+                            {isRequired ? ' (required)' : ''}
                           </span>
                         </label>
 
                         {fieldSchema.enum ? (
                           <select
+                            id={`param-${selectedTool.name}-${fieldName}`}
+                            name={fieldName}
                             value={val}
                             onChange={(e) => handleInputChange(fieldName, e.target.value)}
                             className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
@@ -234,8 +251,10 @@ export const ToolExplorerView: React.FC<ToolExplorerViewProps> = ({
                               </option>
                             ))}
                           </select>
-                        ) : fieldSchema.type === 'integer' || fieldSchema.type === 'number' ? (
+                        ) : resolvedType === 'integer' || resolvedType === 'number' ? (
                           <input
+                            id={`param-${selectedTool.name}-${fieldName}`}
+                            name={fieldName}
                             type="number"
                             value={val}
                             placeholder={fieldSchema.default !== undefined ? String(fieldSchema.default) : ''}
@@ -244,6 +263,8 @@ export const ToolExplorerView: React.FC<ToolExplorerViewProps> = ({
                           />
                         ) : (
                           <input
+                            id={`param-${selectedTool.name}-${fieldName}`}
+                            name={fieldName}
                             type="text"
                             value={val}
                             placeholder={fieldSchema.description || `Enter ${fieldName}`}

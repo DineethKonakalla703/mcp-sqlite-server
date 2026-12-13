@@ -1,13 +1,20 @@
-"""System health, runtime metrics, validated settings, and guarded demo data reset endpoints."""
+"""System health, session issuance, protected settings, and guarded demo reset endpoints."""
 
 import os
 import sqlite3
 from typing import Literal, Optional
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 
+import bridge.config as bridge_config
+from bridge.agent.llm_provider import LLMConfigurationError, validate_endpoint_url
 from bridge.agent.orchestrator import orchestrator
-from bridge.config import DB_PATH
+from bridge.auth import (
+    decode_and_verify_session,
+    issue_session_cookie,
+    require_admin_auth,
+    verify_request_origin,
+)
 from bridge.mcp_client import mcp_manager
 from src.database import get_db_connection
 
@@ -21,18 +28,6 @@ class SettingsUpdateRequest(BaseModel):
     llm_base_url: Optional[str] = Field(default=None, max_length=512)
     llm_model: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
-    @field_validator("llm_base_url")
-    @classmethod
-    def _validate_base_url(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        if not cleaned:
-            return None
-        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
-            raise ValueError("llm_base_url must begin with 'http://' or 'https://'.")
-        return cleaned.rstrip("/")
-
 
 class ResetDemoRequest(BaseModel):
     confirm: bool = Field(
@@ -41,26 +36,56 @@ class ResetDemoRequest(BaseModel):
     )
 
 
+@router.post("/session")
+async def create_or_refresh_session(request: Request, response: Response):
+    """Issue a server-signed HttpOnly session cookie and return bound CSRF token."""
+    verify_request_origin(request)
+    existing = decode_and_verify_session(request.cookies.get("mcp_session"))
+    if existing is not None:
+        return {
+            "session_id": existing.session_id,
+            "csrf_token": existing.csrf_token,
+            "authenticated": True,
+        }
+    session = issue_session_cookie(response)
+    return {
+        "session_id": session.session_id,
+        "csrf_token": session.csrf_token,
+        "authenticated": True,
+    }
+
+
 @router.get("/health")
 async def get_system_health():
-    """Return health status of the bridge and the underlying MCP server subprocess."""
+    """Return active health status of both the FastAPI bridge and MCP subprocess."""
+    mcp_alive = await mcp_manager.check_health()
     return {
-        "status": "healthy" if mcp_manager.is_connected else "degraded",
-        "mcp_server_connected": mcp_manager.is_connected,
+        "status": "healthy" if mcp_alive else "degraded",
+        "bridge_status": "healthy",
+        "mcp_status": "connected" if mcp_alive else "degraded",
+        "mcp_server_connected": mcp_alive,
         "mcp_server_pid": mcp_manager.server_pid,
         "mcp_server_pid_status": mcp_manager.server_pid_status,
         "last_connection_error": mcp_manager.last_connection_error,
+        "reconnect_count": mcp_manager.reconnect_count,
         "uptime_seconds": mcp_manager.uptime_seconds,
-        "database_exists": DB_PATH.exists(),
-        "database_path": str(DB_PATH),
+        "database_exists": bridge_config.DB_PATH.exists(),
+        "database_path": str(bridge_config.DB_PATH),
+        "allow_demo_reset": _is_demo_reset_enabled(),
         "security_scope": "local_single_user",
     }
+
+
+def _is_demo_reset_enabled() -> bool:
+    return os.getenv("ALLOW_DEMO_RESET", "false").strip().lower() == "true"
 
 
 @router.get("/metrics")
 async def get_dashboard_metrics():
     """Return live dashboard statistics gathered from the database and MCP telemetry."""
+    mcp_alive = await mcp_manager.check_health()
     mcp_metrics = mcp_manager.get_metrics()
+    mcp_metrics["server_connected"] = mcp_alive
 
     db_counts = {
         "total_tasks": 0,
@@ -68,10 +93,10 @@ async def get_dashboard_metrics():
         "pending_tasks": 0,
         "total_projects": 0,
     }
-    if DB_PATH.exists():
+    if bridge_config.DB_PATH.exists():
         conn: Optional[sqlite3.Connection] = None
         try:
-            db_uri = f"{DB_PATH.resolve().as_uri()}?mode=ro"
+            db_uri = f"{bridge_config.DB_PATH.resolve().as_uri()}?mode=ro"
             conn = sqlite3.connect(db_uri, uri=True, timeout=5.0)
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM tasks")
@@ -99,18 +124,14 @@ async def get_dashboard_metrics():
         "llm_configured": orchestrator.live_provider.is_configured,
         "llm_api_key_set": orchestrator.live_provider.has_api_key,
         "llm_model": orchestrator.live_provider.model,
+        "allow_demo_reset": _is_demo_reset_enabled(),
     }
 
 
 @router.get("/settings")
 async def get_settings():
-    """Return current configuration (strictly masking any API keys)."""
+    """Return non-sensitive runtime configuration indicators without exposing any key characters."""
     has_key = orchestrator.live_provider.has_api_key
-    masked_key = ""
-    if has_key:
-        raw = orchestrator.live_provider.api_key
-        masked_key = f"{raw[:4]}...{raw[-4:]}" if len(raw) > 8 else "[SET]"
-
     return {
         "mode": orchestrator.current_mode,
         "llm_provider": orchestrator.live_provider.provider,
@@ -118,37 +139,51 @@ async def get_settings():
         "llm_base_url": orchestrator.live_provider.base_url,
         "llm_api_key_set": has_key,
         "llm_endpoint_configured": orchestrator.live_provider.is_configured,
-        "masked_api_key": masked_key,
+        "credential_status": "configured" if has_key else "not_set",
+        "allow_demo_reset": _is_demo_reset_enabled(),
+        "admin_auth_required_for_mutations": True,
     }
 
 
-@router.post("/settings")
+@router.post("/settings", dependencies=[Depends(require_admin_auth)])
 async def update_settings(payload: SettingsUpdateRequest):
-    """Update validated runtime configuration without exposing credentials."""
-    orchestrator.update_settings(
-        mode=payload.mode,
-        provider=payload.llm_provider,
-        api_key=payload.llm_api_key,
-        base_url=payload.llm_base_url,
-        model=payload.llm_model,
-    )
+    """Update validated runtime configuration (requires MCP_ADMIN_TOKEN)."""
+    target_provider = payload.llm_provider or orchestrator.live_provider.provider
+    if payload.llm_base_url is not None:
+        try:
+            validate_endpoint_url(payload.llm_base_url, target_provider)
+        except LLMConfigurationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    try:
+        orchestrator.update_settings(
+            mode=payload.mode,
+            provider=payload.llm_provider,
+            api_key=payload.llm_api_key,
+            base_url=payload.llm_base_url,
+            model=payload.llm_model,
+        )
+    except (LLMConfigurationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
     return {
         "message": "Settings updated successfully.",
         "active_mode": orchestrator.current_mode,
         "llm_provider": orchestrator.live_provider.provider,
         "llm_model": orchestrator.live_provider.model,
+        "llm_base_url": orchestrator.live_provider.base_url,
         "llm_endpoint_configured": orchestrator.live_provider.is_configured,
         "llm_api_key_set": orchestrator.live_provider.has_api_key,
     }
 
 
-@router.post("/reset-demo-data")
+@router.post("/reset-demo-data", dependencies=[Depends(require_admin_auth)])
 async def reset_demo_database(payload: ResetDemoRequest):
-    """Reset and re-seed the SQLite database only when explicitly confirmed."""
-    if os.getenv("ALLOW_DEMO_RESET", "true").lower() != "true":
+    """Reset and re-seed SQLite only when explicitly enabled, authorized, and confirmed."""
+    if not _is_demo_reset_enabled():
         raise HTTPException(
             status_code=403,
-            detail="Demo database reset is disabled by ALLOW_DEMO_RESET configuration.",
+            detail="Demo database reset is disabled (ALLOW_DEMO_RESET=false).",
         )
 
     if not payload.confirm:
@@ -160,13 +195,13 @@ async def reset_demo_database(payload: ResetDemoRequest):
     from scripts.seed_db import seed_db
 
     try:
-        if DB_PATH.exists():
-            with get_db_connection(DB_PATH) as conn:
+        if bridge_config.DB_PATH.exists():
+            with get_db_connection(bridge_config.DB_PATH) as conn:
                 with conn:
                     conn.execute("DELETE FROM task_projects")
                     conn.execute("DELETE FROM tasks")
                     conn.execute("DELETE FROM projects")
-        seed_db(DB_PATH)
+        seed_db(bridge_config.DB_PATH)
         return {"success": True, "message": "Demo database re-seeded cleanly."}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to reset database: {exc}")

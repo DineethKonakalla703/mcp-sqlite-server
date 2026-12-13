@@ -15,15 +15,16 @@ import {
   MCPTool,
 } from './types'
 import {
+  ensureSession,
   fetchDatabaseOverview,
   fetchExecutions,
   fetchMetrics,
   fetchTools,
-  updateSettings,
 } from './api'
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabType>('overview')
+  const [chatMode, setChatMode] = useState<'offline' | 'live_ai'>('offline')
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null)
   const [tools, setTools] = useState<MCPTool[]>([])
   const [executions, setExecutions] = useState<ExecutionRecord[]>([])
@@ -34,6 +35,7 @@ export function App() {
   const refreshAllData = useCallback(async () => {
     setIsRefreshing(true)
     try {
+      await ensureSession().catch(() => null)
       const [m, t, e, db] = await Promise.all([
         fetchMetrics().catch(() => null),
         fetchTools().catch(() => ({ tools: [], count: 0 })),
@@ -73,25 +75,20 @@ export function App() {
     setActiveTab('inspector')
   }
 
-  const handleSwitchMode = async (newMode: string) => {
-    try {
-      await updateSettings({ mode: newMode })
-      refreshAllData()
-    } catch (err) {
-      console.error('Error switching mode:', err)
+  const handleSwitchMode = (newMode: string) => {
+    if (newMode === 'offline' || newMode === 'live_ai') {
+      setChatMode(newMode)
     }
   }
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-950 font-sans text-slate-100">
-      {/* Sidebar Navigation */}
       <Sidebar
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         toolCount={tools.length}
       />
 
-      {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <Navbar
           metrics={metrics}
@@ -114,7 +111,7 @@ export function App() {
             {activeTab === 'chat' && (
               <ChatView
                 onInspectExecution={handleInspectExecution}
-                activeMode={metrics?.active_mode || 'offline'}
+                activeMode={chatMode}
                 onSwitchMode={handleSwitchMode}
                 onToolExecuted={refreshAllData}
               />

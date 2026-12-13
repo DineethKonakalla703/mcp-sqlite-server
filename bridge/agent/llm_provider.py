@@ -1,6 +1,7 @@
 """Live AI Provider supporting OpenAI-compatible and Anthropic Claude APIs
 
-via standardized Model Context Protocol (MCP) dynamic tool schemas.
+with strict provider isolation, credential destination locking, redirect protection,
+and sanitized error propagation.
 """
 
 import json
@@ -8,20 +9,21 @@ import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import httpx
 
-from bridge.config import (
-    LLM_API_KEY,
-    LLM_BASE_URL,
-    LLM_MODEL,
-    LLM_PROVIDER,
-)
+import bridge.config as bridge_config
+from bridge.security import sanitize_upstream_error
 
 logger = logging.getLogger("mcp_bridge.llm")
 
 
 class LLMProviderError(RuntimeError):
     """Raised when communication with the configured LLM provider fails."""
+
+
+class LLMConfigurationError(ValueError):
+    """Raised when provider settings, endpoint URLs, or credentials are invalid or mismatched."""
 
 
 class MalformedLLMResponseError(LLMProviderError):
@@ -51,13 +53,16 @@ def convert_mcp_tools_to_openai_schema(
     """Convert MCP tool specifications into OpenAI/Ollama function definitions."""
     openai_tools = []
     for tool in mcp_tools:
+        schema = tool.get("inputSchema")
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            raise ValueError(f"Tool '{tool.get('name')}' missing valid object inputSchema.")
         openai_tools.append(
             {
                 "type": "function",
                 "function": {
                     "name": tool["name"],
                     "description": tool.get("description", ""),
-                    "parameters": tool.get("inputSchema", {}),
+                    "parameters": schema,
                 },
             }
         )
@@ -70,11 +75,14 @@ def convert_mcp_tools_to_anthropic_schema(
     """Convert MCP tool specifications into Anthropic Claude tool definitions."""
     anthropic_tools = []
     for tool in mcp_tools:
+        schema = tool.get("inputSchema")
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            raise ValueError(f"Tool '{tool.get('name')}' missing valid object inputSchema.")
         anthropic_tools.append(
             {
                 "name": tool["name"],
                 "description": tool.get("description", ""),
-                "input_schema": tool.get("inputSchema", {}),
+                "input_schema": schema,
             }
         )
     return anthropic_tools
@@ -102,7 +110,6 @@ def format_anthropic_messages(
         else:
             return
 
-        # Merge consecutive same-role turns per Anthropic Messages API contract
         if converted and converted[-1]["role"] == role:
             existing = converted[-1]["content"]
             if isinstance(existing, str):
@@ -118,7 +125,6 @@ def format_anthropic_messages(
             if isinstance(sys_text, str) and sys_text.strip():
                 system_prompt = sys_text
         elif role == "tool":
-            # Normalize any generic tool role turn into Anthropic tool_result under user role
             _append_normalized(
                 "user",
                 [
@@ -160,8 +166,63 @@ def format_anthropic_messages(
     return system_prompt, converted
 
 
+def is_loopback_host(hostname: str) -> bool:
+    return (hostname or "").lower() in ("localhost", "127.0.0.1", "::1")
+
+
+def validate_endpoint_url(
+    url: str,
+    provider: str,
+    allow_custom_hosts: Optional[List[str]] = None,
+) -> str:
+    """Validate LLM endpoint URL scheme, absence of embedded credentials, and authorized host."""
+    cleaned = (url or "").strip().rstrip("/")
+    if not cleaned:
+        raise LLMConfigurationError(f"Endpoint base URL is required for provider '{provider}'.")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise LLMConfigurationError(
+            f"Invalid LLM base URL '{cleaned}'. Expected http:// or https:// URL with hostname."
+        )
+    if parsed.username or parsed.password:
+        raise LLMConfigurationError("LLM base URL must not contain embedded userinfo credentials.")
+
+    host = parsed.hostname.lower()
+    scheme = parsed.scheme.lower()
+
+    # Cross-provider endpoint mismatch checks
+    if provider == "anthropic" and host in ("api.openai.com", "api.groq.com"):
+        raise LLMConfigurationError(
+            f"Provider 'anthropic' cannot use OpenAI-compatible host '{host}'."
+        )
+    if provider in ("openai", "groq", "ollama") and host == "api.anthropic.com":
+        raise LLMConfigurationError(
+            f"Provider '{provider}' cannot use Anthropic endpoint '{host}'."
+        )
+
+    defaults = bridge_config.PROVIDER_DEFAULTS[provider]
+    allowed_hosts = tuple(defaults["allowed_hosts"])  # type: ignore[arg-type]
+    extra_hosts = set(allow_custom_hosts if allow_custom_hosts is not None else bridge_config.LLM_ALLOWED_CUSTOM_HOSTS)
+
+    is_allowed = is_loopback_host(host) or (host in allowed_hosts) or (host in extra_hosts)
+    if not is_allowed:
+        raise LLMConfigurationError(
+            f"Endpoint host '{host}' is not in authorized destinations for provider '{provider}'. "
+            "Configure LLM_ALLOWED_CUSTOM_HOSTS to authorize additional hosts explicitly."
+        )
+
+    # Require HTTPS for non-loopback endpoints to protect API keys in transit
+    if not is_loopback_host(host) and scheme != "https":
+        raise LLMConfigurationError(
+            f"Non-local endpoint '{host}' must use HTTPS."
+        )
+
+    return cleaned
+
+
 class LiveAIProvider:
-    """Manages conversational LLM tool selection, multi-step loops, and response synthesis."""
+    """Manages conversational LLM tool selection with strict provider and credential isolation."""
 
     def __init__(
         self,
@@ -171,17 +232,69 @@ class LiveAIProvider:
         model: Optional[str] = None,
         timeout_seconds: float = 45.0,
     ):
-        self.provider = (provider or os.getenv("LLM_PROVIDER", LLM_PROVIDER)).lower()
-        self.api_key = api_key if api_key is not None else os.getenv("LLM_API_KEY", LLM_API_KEY)
-        default_base = (
-            "https://api.anthropic.com/v1"
-            if self.provider == "anthropic"
-            else "https://api.openai.com/v1"
-        )
-        self.base_url = (base_url or os.getenv("LLM_BASE_URL", LLM_BASE_URL) or default_base).rstrip("/")
-        default_model = "claude-3-5-sonnet-20241022" if self.provider == "anthropic" else "gpt-4o-mini"
-        self.model = model or os.getenv("LLM_MODEL", LLM_MODEL) or default_model
+        resolved_provider = (
+            provider if provider is not None else os.getenv("LLM_PROVIDER", bridge_config.LLM_PROVIDER)
+        ).strip().lower()
+        if resolved_provider not in bridge_config.PROVIDER_DEFAULTS:
+            raise LLMConfigurationError(
+                f"Unsupported LLM provider '{resolved_provider}'. "
+                f"Supported: {', '.join(sorted(bridge_config.PROVIDER_DEFAULTS))}."
+            )
+        self.provider = resolved_provider
+        defaults = bridge_config.PROVIDER_DEFAULTS[self.provider]
+
+        # Resolve endpoint strictly per selected provider
+        env_base = os.getenv("LLM_BASE_URL", "").strip()
+        if base_url is not None:
+            raw_base = base_url.strip()
+        elif env_base:
+            raw_base = env_base
+        else:
+            raw_base = str(defaults["base_url"])
+        self.base_url = raw_base.rstrip("/")
+
+        # Resolve model strictly per selected provider
+        env_model = os.getenv("LLM_MODEL", "").strip()
+        if model is not None:
+            raw_model = model.strip()
+        elif env_model:
+            raw_model = env_model
+        else:
+            raw_model = str(defaults["model"])
+        self.model = raw_model
+
+        # Resolve API key isolated by provider when not explicitly supplied
+        if api_key is not None:
+            resolved_key = api_key.strip()
+        else:
+            resolved_key = self._resolve_env_key_for_provider(self.provider)
+        self.api_key = resolved_key
+
+        # Bind any non-empty credential exclusively to its authorized origin & provider
+        self._bound_origin = bridge_config.extract_origin(self.base_url) if self.api_key else ""
+        self._bound_provider = self.provider if self.api_key else ""
         self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def _resolve_env_key_for_provider(provider: str) -> str:
+        """Read provider-appropriate environment credential without mixing OpenAI/Anthropic keys."""
+        provider_specific = {
+            "openai": os.getenv("OPENAI_API_KEY", "").strip(),
+            "anthropic": os.getenv("ANTHROPIC_API_KEY", "").strip(),
+            "groq": os.getenv("GROQ_API_KEY", "").strip(),
+        }
+        specific = provider_specific.get(provider, "")
+        if specific:
+            return specific
+        generic = os.getenv("LLM_API_KEY", "").strip()
+        if generic:
+            # Guard obvious mismatched key prefixes before outbound calls
+            if provider == "openai" and generic.startswith("sk-ant-"):
+                return ""
+            if provider == "anthropic" and generic.startswith("sk-proj-"):
+                return ""
+            return generic
+        return ""
 
     @property
     def has_api_key(self) -> bool:
@@ -190,30 +303,63 @@ class LiveAIProvider:
 
     @property
     def is_local_endpoint(self) -> bool:
-        """Return True when configured against a local endpoint (e.g. Ollama/vLLM)."""
-        lower_url = self.base_url.lower()
-        return (
-            lower_url.startswith("http://localhost")
-            or lower_url.startswith("http://127.0.0.1")
-            or lower_url.startswith("https://localhost")
-            or lower_url.startswith("https://127.0.0.1")
-        )
+        """Return True when configured against a local loopback endpoint."""
+        parsed = urlparse(self.base_url)
+        return bool(parsed.hostname and is_loopback_host(parsed.hostname))
 
     @property
     def is_configured(self) -> bool:
-        """Return True if an API key is configured or a local endpoint is targeted."""
-        return self.has_api_key or self.is_local_endpoint
+        """Return True only when endpoint, model, and required credentials are validly configured."""
+        try:
+            self.validate_configuration()
+            return True
+        except LLMConfigurationError:
+            return False
+
+    def validate_configuration(self) -> None:
+        """Validate provider, endpoint URL, model, and credential-destination binding."""
+        validated_url = validate_endpoint_url(self.base_url, self.provider)
+        if not self.model or not self.model.strip():
+            raise LLMConfigurationError(
+                f"LLM model name is required for provider '{self.provider}'."
+            )
+
+        # Cross-provider key format guard
+        if self.has_api_key:
+            if self.provider == "anthropic" and self.api_key.startswith("sk-proj-"):
+                raise LLMConfigurationError(
+                    "Refusing to send OpenAI API key to Anthropic provider."
+                )
+            if self.provider in ("openai", "groq") and self.api_key.startswith("sk-ant-"):
+                raise LLMConfigurationError(
+                    f"Refusing to send Anthropic API key to '{self.provider}' provider."
+                )
+            current_origin = bridge_config.extract_origin(validated_url)
+            if (
+                self._bound_origin
+                and (current_origin != self._bound_origin or self.provider != self._bound_provider)
+            ):
+                raise LLMConfigurationError(
+                    "Stored API credential is not authorized for the modified provider or destination origin."
+                )
+        else:
+            requires_key = bool(bridge_config.PROVIDER_DEFAULTS[self.provider]["requires_key"])
+            if requires_key and not self.is_local_endpoint:
+                raise LLMConfigurationError(
+                    f"Live AI Mode requires an LLM API Key for provider '{self.provider}'. "
+                    "Set it in server-side .env configuration."
+                )
 
     async def generate_step(
         self,
         messages: List[Dict[str, Any]],
         available_tools: List[Dict[str, Any]],
     ) -> LLMResponse:
-        """Call LLM provider to obtain tool call(s) and/or assistant text."""
-        if not self.is_configured:
-            raise ValueError(
-                "Live AI Mode requires an LLM API Key. Please configure it in Settings or set LLM_API_KEY in your environment."
-            )
+        """Call configured LLM provider after pre-flight validation."""
+        try:
+            self.validate_configuration()
+        except LLMConfigurationError as exc:
+            raise ValueError(str(exc)) from exc
 
         if self.provider == "anthropic":
             return await self._call_anthropic(messages, available_tools)
@@ -236,7 +382,7 @@ class LiveAIProvider:
         messages: List[Dict[str, Any]],
         available_tools: List[Dict[str, Any]],
     ) -> LLMResponse:
-        """Handle OpenAI, Ollama, Groq, vLLM, and compatible chat endpoints."""
+        """Handle OpenAI, Ollama, Groq, and compatible chat endpoints with redirect blocking."""
         openai_tools = convert_mcp_tools_to_openai_schema(available_tools)
         payload = {
             "model": self.model,
@@ -250,17 +396,28 @@ class LiveAIProvider:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            async with httpx.AsyncClient(
+                timeout=self.timeout_seconds,
+                follow_redirects=False,
+            ) as client:
                 resp = await client.post(
                     f"{self.base_url}/chat/completions",
                     json=payload,
                     headers=headers,
                 )
         except httpx.HTTPError as exc:
-            raise LLMProviderError(f"LLM transport error: {exc}") from exc
+            raw_err = str(exc).strip() or type(exc).__name__
+            safe_err = sanitize_upstream_error(raw_err, known_secrets=[self.api_key])
+            raise LLMProviderError(f"LLM transport error: {safe_err}") from exc
+
+        if 300 <= resp.status_code < 400:
+            raise LLMProviderError(
+                f"LLM API redirect ({resp.status_code}) blocked to prevent credential forwarding."
+            )
 
         if resp.status_code != 200:
-            raise LLMProviderError(f"LLM API error ({resp.status_code}): {resp.text}")
+            safe_body = sanitize_upstream_error(resp.text, known_secrets=[self.api_key])
+            raise LLMProviderError(f"LLM API error ({resp.status_code}): {safe_body}")
 
         try:
             data = resp.json()
@@ -314,7 +471,7 @@ class LiveAIProvider:
         messages: List[Dict[str, Any]],
         available_tools: List[Dict[str, Any]],
     ) -> LLMResponse:
-        """Handle Anthropic Claude /v1/messages endpoint preserving all text and tool_use blocks."""
+        """Handle Anthropic Claude /v1/messages endpoint with redirect blocking and error sanitization."""
         anthropic_tools = convert_mcp_tools_to_anthropic_schema(available_tools)
         default_system = (
             "You are the intelligent assistant for the MCP Server Playground. "
@@ -338,17 +495,28 @@ class LiveAIProvider:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            async with httpx.AsyncClient(
+                timeout=self.timeout_seconds,
+                follow_redirects=False,
+            ) as client:
                 resp = await client.post(
                     f"{self.base_url}/messages",
                     json=payload,
                     headers=headers,
                 )
         except httpx.HTTPError as exc:
-            raise LLMProviderError(f"Anthropic transport error: {exc}") from exc
+            raw_err = str(exc).strip() or type(exc).__name__
+            safe_err = sanitize_upstream_error(raw_err, known_secrets=[self.api_key])
+            raise LLMProviderError(f"Anthropic transport error: {safe_err}") from exc
+
+        if 300 <= resp.status_code < 400:
+            raise LLMProviderError(
+                f"Anthropic API redirect ({resp.status_code}) blocked to prevent credential forwarding."
+            )
 
         if resp.status_code != 200:
-            raise LLMProviderError(f"Anthropic API error ({resp.status_code}): {resp.text}")
+            safe_body = sanitize_upstream_error(resp.text, known_secrets=[self.api_key])
+            raise LLMProviderError(f"Anthropic API error ({resp.status_code}): {safe_body}")
 
         try:
             data = resp.json()

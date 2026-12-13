@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import os
+import sys
 import time
 import uuid
 from contextlib import AsyncExitStack
@@ -15,10 +16,12 @@ from typing import Any, Dict, List, Optional
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
+from bridge.approvals import MUTATION_TOOLS
 from bridge.config import (
     DB_PATH,
     EXECUTION_HISTORY_LIMIT,
     MCP_INIT_TIMEOUT_SECONDS,
+    MCP_PING_TIMEOUT_SECONDS,
     MCP_PYTHON_EXE,
     MCP_SERVER_SCRIPT,
     MCP_TOOL_TIMEOUT_SECONDS,
@@ -27,6 +30,35 @@ from bridge.config import (
 from bridge.security import redact_sensitive_data
 
 logger = logging.getLogger("mcp_bridge.client")
+
+
+def extract_tool_definition(tool_obj: Any) -> Dict[str, Any]:
+    """Extract and validate MCP tool schema reliably across MCP SDK v1 (inputSchema) and v2 (input_schema)."""
+    name = getattr(tool_obj, "name", None)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Discovered MCP tool is missing a valid 'name'.")
+
+    description = getattr(tool_obj, "description", None) or ""
+    raw_schema = getattr(tool_obj, "input_schema", None)
+    if raw_schema is None:
+        raw_schema = getattr(tool_obj, "inputSchema", None)
+
+    if not isinstance(raw_schema, dict):
+        raise ValueError(
+            f"Discovered MCP tool '{name}' returned missing or malformed input schema (expected dict)."
+        )
+
+    schema_copy = copy.deepcopy(raw_schema)
+    if schema_copy.get("type") != "object" or not isinstance(schema_copy.get("properties"), dict):
+        raise ValueError(
+            f"Discovered MCP tool '{name}' has invalid JSON schema: must declare type='object' and dict 'properties'."
+        )
+
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": schema_copy,
+    }
 
 
 class MCPExecutionRecord:
@@ -95,26 +127,32 @@ class MCPExecutionRecord:
 
 
 class MCPClientManager:
-    """Manages the lifecycle and tool execution of the local stdio MCP server."""
+    """Manages lifecycle, health probing, bounded recovery, and execution of the stdio MCP server."""
 
     def __init__(
         self,
         db_path: Optional[Path] = None,
         init_timeout: float = MCP_INIT_TIMEOUT_SECONDS,
         tool_timeout: float = MCP_TOOL_TIMEOUT_SECONDS,
+        ping_timeout: float = MCP_PING_TIMEOUT_SECONDS,
+        max_reconnect_attempts: int = 2,
     ):
         self.db_path = db_path or DB_PATH
         self.init_timeout = init_timeout
         self.tool_timeout = tool_timeout
+        self.ping_timeout = ping_timeout
+        self.max_reconnect_attempts = max_reconnect_attempts
         self.session: Optional[ClientSession] = None
         self._exit_stack: Optional[AsyncExitStack] = None
         self._lock = asyncio.Lock()
+        self._reconnect_lock = asyncio.Lock()
         self._request_counter = 100
         self._executions: List[MCPExecutionRecord] = []
         self._start_timestamp = 0.0
         self._is_ready = False
         self._discovered_tools: List[Dict[str, Any]] = []
         self._last_connection_error: Optional[str] = None
+        self._reconnect_count = 0
 
     @property
     def is_connected(self) -> bool:
@@ -122,11 +160,7 @@ class MCPClientManager:
 
     @property
     def server_pid(self) -> Optional[int]:
-        """Return server PID only if exposed through a supported SDK interface.
-
-        The official mcp.client.stdio.stdio_client SDK hides the child Process
-        object inside its async generator and returns only (read, write) streams.
-        """
+        """Return server PID only if exposed through a supported SDK interface."""
         return None
 
     @property
@@ -140,86 +174,161 @@ class MCPClientManager:
         return self._last_connection_error
 
     @property
+    def reconnect_count(self) -> int:
+        return self._reconnect_count
+
+    @property
     def uptime_seconds(self) -> float:
-        if not self._start_timestamp:
+        if not self._start_timestamp or not self.is_connected:
             return 0.0
         return round(time.time() - self._start_timestamp, 1)
+
+    async def _cleanup_dead_session_locked(self, reason: str) -> None:
+        """Close broken stdio transport/session safely and reset readiness state."""
+        self._is_ready = False
+        self._last_connection_error = reason
+        self._start_timestamp = 0.0
+        self.session = None
+        stack = self._exit_stack
+        self._exit_stack = None
+        if stack is not None:
+            try:
+                await stack.aclose()
+            except Exception as exc:
+                logger.warning(f"Cleanup after dead MCP session raised: {exc}")
+
+    async def _start_locked(self) -> None:
+        """Internal start routine executed while holding self._lock."""
+        if self._is_ready and self.session is not None:
+            return
+
+        logger.info("Starting stdio MCP client manager...")
+        exit_stack = AsyncExitStack()
+        try:
+            env = {
+                **os.environ,
+                "PYTHONUNBUFFERED": "1",
+                "DB_PATH": str(self.db_path),
+                "PYTHONPATH": str(PROJECT_ROOT),
+            }
+
+            server_params = StdioServerParameters(
+                command=MCP_PYTHON_EXE,
+                args=[str(MCP_SERVER_SCRIPT)],
+                env=env,
+                cwd=str(PROJECT_ROOT),
+            )
+
+            read_stream, write_stream = await asyncio.wait_for(
+                exit_stack.enter_async_context(stdio_client(server_params, errlog=sys.stderr)),
+                timeout=self.init_timeout,
+            )
+
+            session = await asyncio.wait_for(
+                exit_stack.enter_async_context(ClientSession(read_stream, write_stream)),
+                timeout=self.init_timeout,
+            )
+
+            init_result = await asyncio.wait_for(
+                session.initialize(),
+                timeout=self.init_timeout,
+            )
+            logger.info(f"MCP Session initialized: {init_result}")
+
+            tools_result = await asyncio.wait_for(
+                session.list_tools(),
+                timeout=self.init_timeout,
+            )
+            self._discovered_tools = [
+                extract_tool_definition(t) for t in tools_result.tools
+            ]
+
+            self._exit_stack = exit_stack
+            self.session = session
+            self._start_timestamp = time.time()
+            self._is_ready = True
+            self._last_connection_error = None
+            logger.info(
+                f"MCP Client ready. Discovered {len(self._discovered_tools)} tools."
+            )
+        except Exception as exc:
+            self._last_connection_error = str(exc)
+            self._is_ready = False
+            self.session = None
+            self._start_timestamp = 0.0
+            try:
+                await exit_stack.aclose()
+            except Exception:
+                pass
+            logger.error(f"Failed to start/initialize MCP session: {exc}")
+            raise RuntimeError(f"MCP server connection failed: {exc}") from exc
 
     async def start(self) -> None:
         """Spawn the MCP server child process and establish an MCP client session."""
         async with self._lock:
-            if self._is_ready and self.session is not None:
+            await self._start_locked()
+
+    async def ensure_connected(self, force_restart: bool = False) -> None:
+        """Ensure an active MCP session with serialized bounded reconnection recovery."""
+        if not force_restart and self.is_connected:
+            return
+
+        async with self._reconnect_lock:
+            if not force_restart and self.is_connected:
                 return
 
-            logger.info("Starting stdio MCP client manager...")
-            exit_stack = AsyncExitStack()
-            try:
-                env = {
-                    **os.environ,
-                    "PYTHONUNBUFFERED": "1",
-                    "DB_PATH": str(self.db_path),
-                    "PYTHONPATH": str(PROJECT_ROOT),
-                }
-
-                server_params = StdioServerParameters(
-                    command=MCP_PYTHON_EXE,
-                    args=[str(MCP_SERVER_SCRIPT)],
-                    env=env,
-                    cwd=str(PROJECT_ROOT),
-                )
-
-                read_stream, write_stream = await asyncio.wait_for(
-                    exit_stack.enter_async_context(stdio_client(server_params)),
-                    timeout=self.init_timeout,
-                )
-
-                session = await asyncio.wait_for(
-                    exit_stack.enter_async_context(ClientSession(read_stream, write_stream)),
-                    timeout=self.init_timeout,
-                )
-
-                init_result = await asyncio.wait_for(
-                    session.initialize(),
-                    timeout=self.init_timeout,
-                )
-                logger.info(f"MCP Session initialized: {init_result}")
-
-                tools_result = await asyncio.wait_for(
-                    session.list_tools(),
-                    timeout=self.init_timeout,
-                )
-                self._discovered_tools = [
-                    {
-                        "name": t.name,
-                        "description": t.description or "",
-                        "inputSchema": getattr(t, "inputSchema", {}),
-                    }
-                    for t in tools_result.tools
-                ]
-
-                self._exit_stack = exit_stack
-                self.session = session
-                self._start_timestamp = time.time()
-                self._is_ready = True
-                self._last_connection_error = None
-                logger.info(
-                    f"MCP Client ready. Discovered {len(self._discovered_tools)} tools."
-                )
-            except Exception as exc:
-                self._last_connection_error = str(exc)
-                self._is_ready = False
-                self.session = None
+            last_exc: Optional[Exception] = None
+            for attempt in range(1, self.max_reconnect_attempts + 1):
                 try:
-                    await exit_stack.aclose()
-                except Exception:
-                    pass
-                logger.error(f"Failed to start/initialize MCP session: {exc}")
-                raise RuntimeError(f"MCP server connection failed: {exc}") from exc
+                    async with self._lock:
+                        if force_restart or not self.is_connected:
+                            is_recovery = (
+                                attempt > 1
+                                or force_restart
+                                or self._last_connection_error is not None
+                                or self._exit_stack is not None
+                            )
+                            if self._exit_stack is not None or self.session is not None:
+                                await self._cleanup_dead_session_locked(
+                                    self._last_connection_error or "Reconnecting dead session"
+                                )
+                            await self._start_locked()
+                            if is_recovery:
+                                self._reconnect_count += 1
+                    return
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning(f"MCP reconnect attempt {attempt}/{self.max_reconnect_attempts} failed: {exc}")
+                    await asyncio.sleep(0.1)
+
+            raise RuntimeError(
+                f"MCP server unavailable after {self.max_reconnect_attempts} connection attempt(s): {last_exc}"
+            )
+
+    async def check_health(self) -> bool:
+        """Actively probe the MCP child session; detects unexpected subprocess exits immediately."""
+        if not self._is_ready or self.session is None:
+            return False
+
+        async with self._lock:
+            if not self._is_ready or self.session is None:
+                return False
+            try:
+                await asyncio.wait_for(self.session.send_ping(), timeout=self.ping_timeout)
+                return True
+            except Exception as exc:
+                logger.error(f"MCP server health ping failed: {exc}")
+                await self._cleanup_dead_session_locked(f"MCP subprocess disconnected: {exc}")
+                return False
+
+    async def recover(self) -> List[Dict[str, Any]]:
+        """Explicitly clean up any failed session and restart the MCP subprocess + tool catalog."""
+        await self.ensure_connected(force_restart=True)
+        return copy.deepcopy(self._discovered_tools)
 
     async def list_tools(self) -> List[Dict[str, Any]]:
-        """Retrieve all registered MCP tools dynamically from the server."""
-        if not self._is_ready or not self.session:
-            await self.start()
+        """Retrieve all registered MCP tools dynamically, recovering cleanly if session died."""
+        await self.ensure_connected()
 
         async with self._lock:
             assert self.session is not None
@@ -229,17 +338,18 @@ class MCPClientManager:
                     timeout=self.tool_timeout,
                 )
                 self._discovered_tools = [
-                    {
-                        "name": t.name,
-                        "description": t.description or "",
-                        "inputSchema": getattr(t, "inputSchema", {}),
-                    }
-                    for t in tools_result.tools
+                    extract_tool_definition(t) for t in tools_result.tools
                 ]
+                return copy.deepcopy(self._discovered_tools)
+            except ValueError:
+                raise
             except Exception as exc:
                 logger.error(f"Error refreshing tools from MCP server: {exc}")
-                raise RuntimeError(f"Failed to list MCP tools: {exc}") from exc
-            return copy.deepcopy(self._discovered_tools)
+                await self._cleanup_dead_session_locked(f"list_tools connection error: {exc}")
+
+        # Single bounded reconnect + refresh attempt if transport died unexpectedly
+        await self.ensure_connected(force_restart=True)
+        return copy.deepcopy(self._discovered_tools)
 
     async def call_tool(
         self,
@@ -250,9 +360,10 @@ class MCPClientManager:
         mode: str = "manual",
         timeout_seconds: Optional[float] = None,
     ) -> MCPExecutionRecord:
-        """Execute a tool via the MCP client over stdio with full telemetry capture.
+        """Execute a tool via MCP stdio with telemetry capture.
 
-        Timed-out calls are never automatically retried to avoid duplicate writes.
+        Timed-out or mid-flight failed calls are NEVER automatically retried so
+        uncertain mutations cannot execute twice.
         """
         execution_id = f"exec_{uuid.uuid4().hex[:12]}"
         self._request_counter += 1
@@ -303,13 +414,14 @@ class MCPClientManager:
         )
 
         effective_timeout = timeout_seconds if timeout_seconds is not None else self.tool_timeout
+        dispatched = False
 
         try:
-            if not self._is_ready or not self.session:
-                await self.start()
+            await self.ensure_connected()
 
             async with self._lock:
                 assert self.session is not None
+                dispatched = True
                 result = await asyncio.wait_for(
                     self.session.call_tool(tool_name, arguments),
                     timeout=effective_timeout,
@@ -317,7 +429,6 @@ class MCPClientManager:
                 record.end_time = time.perf_counter()
                 record.duration_ms = (record.end_time - record.start_time) * 1000.0
 
-                # Extract content blocks cleanly
                 raw_text = ""
                 if getattr(result, "content", None):
                     raw_text = "\n".join(
@@ -329,7 +440,6 @@ class MCPClientManager:
                 except Exception:
                     parsed_data = raw_text
 
-                # Installed MCP SDK uses snake_case `is_error` on CallToolResult
                 sdk_is_error = bool(getattr(result, "is_error", False))
                 app_is_error = (
                     isinstance(parsed_data, dict) and parsed_data.get("success") is False
@@ -384,24 +494,35 @@ class MCPClientManager:
             }
             record.add_step("Execution Timeout", record.error_message, record.jsonrpc_response)
             logger.error(record.error_message)
+            # Clean up potentially wedged pipe after timeout
+            async with self._lock:
+                await self._cleanup_dead_session_locked(record.error_message)
 
         except Exception as exc:
             record.end_time = time.perf_counter()
             record.duration_ms = (record.end_time - record.start_time) * 1000.0
             record.status = "error"
             record.error_type = "connection_or_protocol_error"
-            record.error_message = str(exc)
+            note = (
+                " Execution outcome uncertain; not automatically retried."
+                if dispatched and tool_name in MUTATION_TOOLS
+                else ""
+            )
+            record.error_message = f"{exc}{note}"
             record.jsonrpc_response = {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32603, "message": str(exc)},
+                "error": {"code": -32603, "message": record.error_message},
             }
             record.add_step(
                 "Protocol Exception",
-                f"Exception communicating with MCP Server: {exc}",
-                {"error": str(exc)},
+                f"Exception communicating with MCP Server: {record.error_message}",
+                {"error": record.error_message},
             )
-            logger.error(f"Error calling MCP tool {tool_name}: {exc}")
+            logger.error(f"Error calling MCP tool {tool_name}: {record.error_message}")
+            if dispatched:
+                async with self._lock:
+                    await self._cleanup_dead_session_locked(f"MCP transport failure: {exc}")
 
         self._record_execution(record)
         return record
@@ -440,6 +561,7 @@ class MCPClientManager:
             "registered_tools_count": len(self._discovered_tools),
             "server_connected": self.is_connected,
             "server_pid_status": self.server_pid_status,
+            "reconnect_count": self._reconnect_count,
             "uptime_seconds": self.uptime_seconds,
         }
 

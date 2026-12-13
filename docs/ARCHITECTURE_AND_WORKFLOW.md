@@ -13,8 +13,9 @@ flowchart TB
         DBView["DatabaseExplorerView"]
     end
 
-    subgraph FastAPIBridge["FastAPI Bridge (bridge/main.py — 15 API Endpoints)"]
+    subgraph FastAPIBridge["FastAPI Bridge (bridge/main.py — 16 /api/* Operations across 15 Paths)"]
         Routers["Routers: chat, tools, approvals, inspector, database, system"]
+        Auth["Session Cookie + CSRF + MCP_ADMIN_TOKEN (bridge/auth.py)"]
         Approvals["ApprovalManager (bridge/approvals.py)"]
         Security["Security & Validation (bridge/security.py)"]
         Orchestrator["AgentOrchestrator (bridge/agent/orchestrator.py)"]

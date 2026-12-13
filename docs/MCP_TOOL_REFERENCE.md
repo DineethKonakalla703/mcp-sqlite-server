@@ -17,24 +17,25 @@ All 8 tools are registered in [server.py](../server.py), implemented in [src/too
 
 ---
 
-## 2. FastAPI Bridge Endpoints (15 Unique `/api/*` Method+Path Routes)
+## 2. FastAPI Bridge Endpoints (16 `/api/*` HTTP Operations across 15 Unique Paths)
 
-*Counting methodology: 15 distinct `(HTTP method, path)` operations under `/api/*` reported by `app.openapi()["paths"]`, excluding FastAPI built-ins (`/openapi.json`, `/docs`, `/docs/oauth2-redirect`, `/redoc`), the static `/assets` mount, and the SPA `GET /{full_path:path}` catch-all.*
+*Counting methodology: 16 distinct `(HTTP method, path)` operations across 15 `/api/*` paths reported by `app.openapi()["paths"]` (`GET` and `POST` on `/api/system/settings` share one path, plus `POST /api/system/session`), excluding FastAPI built-ins (`/openapi.json`, `/docs`, `/docs/oauth2-redirect`, `/redoc`), the static `/assets` mount, and the SPA `GET /{full_path:path}` catch-all.*
 
 | Method | Path | Purpose | Security / Validation |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/tools` | List 8 tools discovered via MCP `tools/list` | Dynamic discovery over stdio |
-| `POST` | `/api/tools/execute` | Execute read tool manually or stage approval for write tool | Catalog allowlist; `create_task`/`update_task_status` cannot bypass confirmation |
-| `POST` | `/api/chat` | Process natural language chat (`offline` or `live_ai`) | Max length, mode Literal check, pauses on writes |
-| `GET` | `/api/approvals` | Inspect pending/resolved approvals (safe summary) | Redacted args; omits internal `resume_context` |
-| `POST` | `/api/approvals/{approval_id}/approve` | Approve & execute pending write (+ resume multi-step LLM) | Session binding (`403`), TTL (`410`), single-use lock (`409`), digest (`400`) |
-| `POST` | `/api/approvals/{approval_id}/reject` | Reject pending write without mutating SQLite | Session binding (`403`), single-use lock (`409`) |
+| `POST` | `/api/tools/execute` | Execute read tool manually or stage approval for write tool | Cookie+CSRF session, catalog allowlist; mutations cannot bypass confirmation |
+| `POST` | `/api/chat` | Process natural language chat (`offline` or `live_ai`) | Cookie+CSRF session, max length, mode Literal check, pauses on writes |
+| `GET` | `/api/approvals` | Inspect pending/resolved approvals for caller's session | Authenticated session cookie; omits internal `resume_context` |
+| `POST` | `/api/approvals/{approval_id}/approve` | Approve & execute pending write (+ resume multi-step LLM) | Cookie+CSRF + session binding (`403`), TTL (`410`), single-use lock (`409`), digest (`400`) |
+| `POST` | `/api/approvals/{approval_id}/reject` | Reject pending write without mutating SQLite | Cookie+CSRF + session binding (`403`), single-use lock (`409`) |
 | `GET` | `/api/inspector/executions` | Recent telemetry traces | Sensitive tokens/keys redacted |
 | `GET` | `/api/inspector/executions/{execution_id}` | Single trace (`jsonrpc_request`, `jsonrpc_response`, `steps`) | Returns `404` if missing |
 | `GET` | `/api/database/overview` | Read-only schema metadata & row counts | SQLite `?mode=ro` URI |
 | `GET` | `/api/database/tables/{table_name}` | Paginated records with search for allowed tables | Table allowlist (`tasks`, `projects`, `task_projects`), escaped `LIKE` |
-| `GET` | `/api/system/health` | Bridge + MCP connectivity & DB status | Reports `mcp_server_pid_status` accurately without private SDK hacks |
+| `POST` | `/api/system/session` | Issue server-signed `HttpOnly; SameSite=Strict` cookie + CSRF token | `Origin` header validation |
+| `GET` | `/api/system/health` | Active bridge + `send_ping()` MCP subprocess health & DB status | Reports `"degraded"` if child exited + `reconnect_count` |
 | `GET` | `/api/system/metrics` | Live tool execution counts & DB task counts | Read-only SQLite + in-memory metrics |
-| `GET` | `/api/system/settings` | Current mode & masked LLM configuration | Distinguishes `llm_api_key_set` vs `llm_endpoint_configured`; never returns raw keys |
-| `POST` | `/api/system/settings` | Update runtime mode/provider/model/base URL/key | Pydantic Literal + `http(s)://` URL validation |
-| `POST` | `/api/system/reset-demo-data` | Re-seed initial SQLite demo dataset | Requires explicit `{"confirm": true}` + `ALLOW_DEMO_RESET=true` |
+| `GET` | `/api/system/settings` | Current mode & boolean key/endpoint indicators | Never returns raw or partial API key characters (`sk-...`) |
+| `POST` | `/api/system/settings` | Update runtime mode/provider/model/base URL/key | Requires `X-Admin-Token` (`MCP_ADMIN_TOKEN`), validated `http(s)://` URL; clears stored key if provider/endpoint changes |
+| `POST` | `/api/system/reset-demo-data` | Re-seed initial SQLite demo dataset | Requires `X-Admin-Token`, explicit `{"confirm": true}`, AND `ALLOW_DEMO_RESET=true` (default `false`) |

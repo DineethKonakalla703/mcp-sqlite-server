@@ -1,8 +1,8 @@
-"""Security utilities for argument validation, schema checking, and log redaction."""
+"""Security utilities for argument validation, schema checking, and secret redaction."""
 
 import copy
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from jsonschema import ValidationError as JSONSchemaError, validate as jsonschema_validate
 from pydantic import ValidationError as PydanticValidationError
 
@@ -24,11 +24,24 @@ SENSITIVE_KEY_PATTERNS = (
     "passwd",
     "authorization",
     "x-api-key",
+    "x-admin-token",
     "credential",
+    "cookie",
 )
 
 SECRET_VALUE_REGEX = re.compile(
-    r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})",
+    r"("
+    r"sk-ant-[A-Za-z0-9_-]{6,}"
+    r"|sk-proj-[A-Za-z0-9_-]{6,}"
+    r"|sk-[A-Za-z0-9_-]{6,}"
+    r"|gsk_[A-Za-z0-9_-]{6,}"
+    r"|hf_[A-Za-z0-9_-]{6,}"
+    r"|ghp_[A-Za-z0-9]{6,}"
+    r"|AIza[A-Za-z0-9_-]{8,}"
+    r"|Bearer\s+[A-Za-z0-9._~+/-]+=*"
+    r"|x-api-key:\s*[^\s,;\"']+"
+    r"|https?://[^/\s:@]+:[^/\s@]+@"
+    r")",
     re.IGNORECASE,
 )
 
@@ -42,10 +55,20 @@ TOOL_INPUT_MODELS = {
 }
 
 
-def redact_sensitive_data(value: Any, _depth: int = 0) -> Any:
-    """Recursively redact sensitive keys and token strings from execution traces."""
+def redact_sensitive_data(
+    value: Any,
+    extra_secrets: Optional[Iterable[Optional[str]]] = None,
+    _depth: int = 0,
+) -> Any:
+    """Recursively redact sensitive keys, known secrets, auth headers, and provider key patterns."""
     if _depth > 10:
         return "[REDACTED_DEPTH_LIMIT]"
+
+    secret_literals = [
+        s.strip()
+        for s in (extra_secrets or ())
+        if isinstance(s, str) and len(s.strip()) >= 4
+    ]
 
     if isinstance(value, dict):
         sanitized: Dict[str, Any] = {}
@@ -54,16 +77,33 @@ def redact_sensitive_data(value: Any, _depth: int = 0) -> Any:
             if any(pat in key_lower for pat in SENSITIVE_KEY_PATTERNS):
                 sanitized[k] = "[REDACTED]"
             else:
-                sanitized[k] = redact_sensitive_data(v, _depth + 1)
+                sanitized[k] = redact_sensitive_data(v, secret_literals, _depth + 1)
         return sanitized
 
     if isinstance(value, list):
-        return [redact_sensitive_data(item, _depth + 1) for item in value]
+        return [redact_sensitive_data(item, secret_literals, _depth + 1) for item in value]
 
     if isinstance(value, str):
-        return SECRET_VALUE_REGEX.sub("[REDACTED_SECRET]", value)
+        masked = value
+        for lit in secret_literals:
+            if lit in masked:
+                masked = masked.replace(lit, "[REDACTED_SECRET]")
+        return SECRET_VALUE_REGEX.sub("[REDACTED_SECRET]", masked)
 
     return value
+
+
+def sanitize_upstream_error(
+    raw_message: str,
+    known_secrets: Optional[Iterable[Optional[str]]] = None,
+    max_length: int = 300,
+) -> str:
+    """Sanitize upstream HTTP or transport error text so secrets never leak to clients/logs."""
+    cleaned = redact_sensitive_data(str(raw_message or ""), extra_secrets=known_secrets)
+    cleaned = " ".join(cleaned.splitlines()).strip()
+    if len(cleaned) > max_length:
+        cleaned = cleaned[:max_length] + "... [truncated]"
+    return cleaned
 
 
 def validate_tool_invocation(
@@ -85,19 +125,20 @@ def validate_tool_invocation(
         return False, "Tool arguments must be a JSON object.", {}
 
     # 1. Validate against dynamically discovered MCP JSON Schema
-    tool_schema = catalog[tool_name].get("inputSchema") or {}
-    if tool_schema:
-        try:
-            jsonschema_validate(instance=args_dict, schema=tool_schema)
-        except JSONSchemaError as exc:
-            return False, f"Schema validation error for '{tool_name}': {exc.message}", {}
+    tool_schema = catalog[tool_name].get("inputSchema")
+    if not isinstance(tool_schema, dict) or tool_schema.get("type") != "object":
+        return False, f"Malformed or missing discovered JSON input schema for tool '{tool_name}'.", {}
+
+    try:
+        jsonschema_validate(instance=args_dict, schema=tool_schema)
+    except JSONSchemaError as exc:
+        return False, f"Schema validation error for '{tool_name}': {exc.message}", {}
 
     # 2. Enforce stricter domain Pydantic validation for parameterized tools
     model_cls = TOOL_INPUT_MODELS.get(tool_name)
     if model_cls is not None:
         try:
             validated = model_cls(**args_dict)
-            # Only keep explicitly provided non-None keys or validated defaults cleanly
             cleaned = {
                 k: getattr(validated, k)
                 for k in args_dict.keys()
@@ -114,7 +155,6 @@ def validate_tool_invocation(
                 msgs.append(f"{loc}: {msg}" if loc and loc not in msg.lower() else msg)
             return False, "; ".join(msgs), {}
     elif args_dict:
-        # Zero-arg tools (list_projects, get_task_summary)
         return False, f"Tool '{tool_name}' does not accept arguments.", {}
 
     return True, None, args_dict

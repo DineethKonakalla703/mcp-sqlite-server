@@ -10,21 +10,27 @@ import {
 
 const BASE_URL = ''
 
-export function getSessionId(): string {
-  const key = 'mcp_playground_session_id'
-  try {
-    let existing = window.sessionStorage.getItem(key)
-    if (!existing) {
-      existing =
-        typeof crypto !== 'undefined' && crypto.randomUUID
-          ? `sess_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
-          : `sess_${Math.random().toString(36).slice(2, 14)}`
-      window.sessionStorage.setItem(key, existing)
-    }
-    return existing
-  } catch {
-    return 'sess_browser_default'
+let activeCsrfToken = ''
+let sessionInitPromise: Promise<string> | null = null
+
+export async function ensureSession(): Promise<string> {
+  if (activeCsrfToken) return activeCsrfToken
+  if (!sessionInitPromise) {
+    sessionInitPromise = fetch(`${BASE_URL}/api/system/session`, {
+      method: 'POST',
+      credentials: 'same-origin',
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Failed to initialize server session')
+        const data = await res.json()
+        activeCsrfToken = data.csrf_token || ''
+        return activeCsrfToken
+      })
+      .finally(() => {
+        sessionInitPromise = null
+      })
   }
+  return sessionInitPromise
 }
 
 async function parseErrorDetail(res: Response, fallback: string): Promise<string> {
@@ -40,19 +46,19 @@ async function parseErrorDetail(res: Response, fallback: string): Promise<string
 }
 
 export async function fetchHealth(): Promise<any> {
-  const res = await fetch(`${BASE_URL}/api/system/health`)
+  const res = await fetch(`${BASE_URL}/api/system/health`, { credentials: 'same-origin' })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch health'))
   return res.json()
 }
 
 export async function fetchMetrics(): Promise<DashboardMetrics> {
-  const res = await fetch(`${BASE_URL}/api/system/metrics`)
+  const res = await fetch(`${BASE_URL}/api/system/metrics`, { credentials: 'same-origin' })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch metrics'))
   return res.json()
 }
 
 export async function fetchTools(): Promise<{ tools: MCPTool[]; count: number }> {
-  const res = await fetch(`${BASE_URL}/api/tools`)
+  const res = await fetch(`${BASE_URL}/api/tools`, { credentials: 'same-origin' })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch tools'))
   return res.json()
 }
@@ -69,14 +75,15 @@ export async function executeToolManual(
   is_mutation?: boolean
   pending_approval?: PendingApproval | null
 }> {
-  const session_id = getSessionId()
+  const csrf = await ensureSession()
   const res = await fetch(`${BASE_URL}/api/tools/execute`, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
-      'X-Session-Id': session_id,
+      'X-CSRF-Token': csrf,
     },
-    body: JSON.stringify({ tool_name, arguments: arguments_obj, session_id }),
+    body: JSON.stringify({ tool_name, arguments: arguments_obj }),
   })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to execute tool'))
   return res.json()
@@ -87,14 +94,15 @@ export async function sendChatMessage(
   mode?: string,
   conversation_history?: any[]
 ): Promise<ChatResponsePayload> {
-  const session_id = getSessionId()
+  const csrf = await ensureSession()
   const res = await fetch(`${BASE_URL}/api/chat`, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
-      'X-Session-Id': session_id,
+      'X-CSRF-Token': csrf,
     },
-    body: JSON.stringify({ message, mode, conversation_history, session_id }),
+    body: JSON.stringify({ message, mode, conversation_history }),
   })
   if (!res.ok) {
     throw new Error(await parseErrorDetail(res, 'Failed to process chat message'))
@@ -106,14 +114,15 @@ export async function approvePendingWrite(
   approval_id: string,
   expected_args_digest?: string
 ): Promise<ChatResponsePayload & { result?: any; duration_ms?: number }> {
-  const session_id = getSessionId()
+  const csrf = await ensureSession()
   const res = await fetch(`${BASE_URL}/api/approvals/${approval_id}/approve`, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
-      'X-Session-Id': session_id,
+      'X-CSRF-Token': csrf,
     },
-    body: JSON.stringify({ session_id, expected_args_digest }),
+    body: JSON.stringify({ expected_args_digest }),
   })
   if (!res.ok) {
     throw new Error(await parseErrorDetail(res, 'Failed to approve write operation'))
@@ -125,14 +134,15 @@ export async function rejectPendingWrite(
   approval_id: string,
   reason?: string
 ): Promise<ChatResponsePayload> {
-  const session_id = getSessionId()
+  const csrf = await ensureSession()
   const res = await fetch(`${BASE_URL}/api/approvals/${approval_id}/reject`, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
-      'X-Session-Id': session_id,
+      'X-CSRF-Token': csrf,
     },
-    body: JSON.stringify({ session_id, reason }),
+    body: JSON.stringify({ reason }),
   })
   if (!res.ok) {
     throw new Error(await parseErrorDetail(res, 'Failed to reject write operation'))
@@ -141,19 +151,23 @@ export async function rejectPendingWrite(
 }
 
 export async function fetchExecutions(limit = 50): Promise<{ executions: ExecutionRecord[]; count: number }> {
-  const res = await fetch(`${BASE_URL}/api/inspector/executions?limit=${limit}`)
+  const res = await fetch(`${BASE_URL}/api/inspector/executions?limit=${limit}`, {
+    credentials: 'same-origin',
+  })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch execution history'))
   return res.json()
 }
 
 export async function fetchExecutionById(id: string): Promise<{ execution: ExecutionRecord }> {
-  const res = await fetch(`${BASE_URL}/api/inspector/executions/${id}`)
+  const res = await fetch(`${BASE_URL}/api/inspector/executions/${id}`, {
+    credentials: 'same-origin',
+  })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch execution detail'))
   return res.json()
 }
 
 export async function fetchDatabaseOverview(): Promise<DatabaseOverview> {
-  const res = await fetch(`${BASE_URL}/api/database/overview`)
+  const res = await fetch(`${BASE_URL}/api/database/overview`, { credentials: 'same-origin' })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch database overview'))
   return res.json()
 }
@@ -166,33 +180,44 @@ export async function fetchTableRecords(
 ): Promise<{ table: string; total: number; limit: number; offset: number; rows: any[] }> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
   if (search) params.append('search', search)
-  const res = await fetch(`${BASE_URL}/api/database/tables/${table_name}?${params.toString()}`)
+  const res = await fetch(`${BASE_URL}/api/database/tables/${table_name}?${params.toString()}`, {
+    credentials: 'same-origin',
+  })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch table records'))
   return res.json()
 }
 
 export async function fetchSettings(): Promise<SettingsData> {
-  const res = await fetch(`${BASE_URL}/api/system/settings`)
+  const res = await fetch(`${BASE_URL}/api/system/settings`, { credentials: 'same-origin' })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch settings'))
   return res.json()
 }
 
 export async function updateSettings(
-  settings: Partial<SettingsData> & { llm_api_key?: string }
+  settings: Partial<SettingsData> & { llm_api_key?: string },
+  adminToken: string
 ): Promise<any> {
   const res = await fetch(`${BASE_URL}/api/system/settings`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Admin-Token': adminToken,
+    },
     body: JSON.stringify(settings),
   })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to update settings'))
   return res.json()
 }
 
-export async function resetDemoDatabase(): Promise<any> {
+export async function resetDemoDatabase(adminToken: string): Promise<any> {
   const res = await fetch(`${BASE_URL}/api/system/reset-demo-data`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Admin-Token': adminToken,
+    },
     body: JSON.stringify({ confirm: true }),
   })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to reset demo data'))

@@ -10,9 +10,11 @@ stdio server process.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Annotated, Any, Callable, Dict, Optional
+from pydantic import Field
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -109,9 +111,26 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
         ),
     )
     def list_tasks(
-        status: Optional[str] = None,
-        priority: Optional[str] = None,
-        limit: int = 20,
+        status: Annotated[
+            Optional[str],
+            Field(
+                default=None,
+                description="Filter by status ('pending', 'in_progress', 'completed').",
+                json_schema_extra={"enum": ["pending", "in_progress", "completed"]},
+            ),
+        ] = None,
+        priority: Annotated[
+            Optional[str],
+            Field(
+                default=None,
+                description="Filter by priority ('low', 'medium', 'high', 'urgent').",
+                json_schema_extra={"enum": ["low", "medium", "high", "urgent"]},
+            ),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(default=20, description="Maximum tasks to return (1-100, default 20)."),
+        ] = 20,
     ) -> CallToolResult:
         """List tasks with optional status and priority filtering."""
         return _execute_tool(
@@ -129,7 +148,12 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
         name="get_task",
         description="Retrieve complete details for a specific task using its unique integer ID.",
     )
-    def get_task(task_id: int) -> CallToolResult:
+    def get_task(
+        task_id: Annotated[
+            int,
+            Field(description="Positive integer ID of the task.", json_schema_extra={"minimum": 1}),
+        ],
+    ) -> CallToolResult:
         """Get task by ID."""
         return _execute_tool(
             "get_task",
@@ -144,7 +168,19 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
             "Safe against SQL injection."
         ),
     )
-    def search_tasks(query: str, limit: int = 10) -> CallToolResult:
+    def search_tasks(
+        query: Annotated[
+            str,
+            Field(
+                description="Non-empty search string (1-100 characters).",
+                json_schema_extra={"minLength": 1, "maxLength": 100},
+            ),
+        ],
+        limit: Annotated[
+            int,
+            Field(default=10, description="Maximum results to return (1-100, default 10)."),
+        ] = 10,
+    ) -> CallToolResult:
         """Search tasks by title and description."""
         return _execute_tool(
             "search_tasks",
@@ -168,7 +204,12 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
         name="get_project_tasks",
         description="Retrieve all tasks assigned to a specific project by project ID.",
     )
-    def get_project_tasks(project_id: int) -> CallToolResult:
+    def get_project_tasks(
+        project_id: Annotated[
+            int,
+            Field(description="Positive integer ID of the project.", json_schema_extra={"minimum": 1}),
+        ],
+    ) -> CallToolResult:
         """Get tasks for a specific project."""
         return _execute_tool(
             "get_project_tasks",
@@ -184,11 +225,41 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
         ),
     )
     def create_task(
-        title: str,
-        description: str = "",
-        priority: str = "medium",
-        due_date: Optional[str] = None,
-        project_id: Optional[int] = None,
+        title: Annotated[
+            str,
+            Field(
+                description="Title of the task (1-200 characters).",
+                json_schema_extra={"minLength": 1, "maxLength": 200},
+            ),
+        ],
+        description: Annotated[
+            str,
+            Field(
+                default="",
+                description="Detailed description (up to 2000 characters).",
+                json_schema_extra={"maxLength": 2000},
+            ),
+        ] = "",
+        priority: Annotated[
+            str,
+            Field(
+                default="medium",
+                description="Priority level ('low', 'medium', 'high', 'urgent'). Default is 'medium'.",
+                json_schema_extra={"enum": ["low", "medium", "high", "urgent"]},
+            ),
+        ] = "medium",
+        due_date: Annotated[
+            Optional[str],
+            Field(default=None, description="Optional due date in YYYY-MM-DD or ISO 8601 format."),
+        ] = None,
+        project_id: Annotated[
+            Optional[int],
+            Field(
+                default=None,
+                description="Optional positive integer project ID to link to this task.",
+                json_schema_extra={"minimum": 1},
+            ),
+        ] = None,
     ) -> CallToolResult:
         """Create a new task."""
         return _execute_tool(
@@ -208,7 +279,19 @@ def create_server(database_path: Optional[Path] = None) -> MCPServer:
         name="update_task_status",
         description="Update the status of an existing task to 'pending', 'in_progress', or 'completed'.",
     )
-    def update_task_status(task_id: int, status: str) -> CallToolResult:
+    def update_task_status(
+        task_id: Annotated[
+            int,
+            Field(description="Positive integer ID of the task.", json_schema_extra={"minimum": 1}),
+        ],
+        status: Annotated[
+            str,
+            Field(
+                description="New status ('pending', 'in_progress', 'completed').",
+                json_schema_extra={"enum": ["pending", "in_progress", "completed"]},
+            ),
+        ],
+    ) -> CallToolResult:
         """Update a task's status."""
         return _execute_tool(
             "update_task_status",
@@ -246,7 +329,7 @@ def main() -> None:
     """Initialize database and start MCP server using stdio transport."""
     logger.info("Initializing SQLite database if not present...")
     init_db(DB_PATH)
-    logger.info(f"Starting MCP SQLite Server over stdio (Database: {DB_PATH})")
+    logger.info(f"Starting MCP SQLite Server over stdio (PID={os.getpid()}, Database: {DB_PATH})")
     server.run(transport="stdio")
 
 

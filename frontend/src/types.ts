@@ -1,16 +1,23 @@
+export interface SchemaProperty {
+  type?: string
+  title?: string
+  description?: string
+  default?: any
+  enum?: string[]
+  anyOf?: Array<{ type?: string }>
+  minimum?: number
+  exclusiveMinimum?: number
+  maximum?: number
+  minLength?: number
+  maxLength?: number
+}
+
 export interface MCPTool {
   name: string
   description: string
   inputSchema: {
     type?: string
-    properties?: Record<string, {
-      type?: string
-      description?: string
-      default?: any
-      enum?: string[]
-      minimum?: number
-      maximum?: number
-    }>
+    properties?: Record<string, SchemaProperty>
     required?: string[]
   }
 }
@@ -67,6 +74,7 @@ export interface DashboardMetrics {
   registered_tools_count: number
   server_connected: boolean
   server_pid_status?: string
+  reconnect_count?: number
   uptime_seconds: number
   total_tasks: number
   completed_tasks: number
@@ -77,6 +85,7 @@ export interface DashboardMetrics {
   llm_configured: boolean
   llm_api_key_set?: boolean
   llm_model: string
+  allow_demo_reset?: boolean
 }
 
 export interface ChatResponsePayload {
@@ -144,5 +153,7 @@ export interface SettingsData {
   llm_base_url: string
   llm_api_key_set: boolean
   llm_endpoint_configured?: boolean
-  masked_api_key: string
+  credential_status: 'configured' | 'not_set'
+  allow_demo_reset: boolean
+  admin_auth_required_for_mutations: boolean
 }

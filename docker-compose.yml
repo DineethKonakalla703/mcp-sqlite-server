@@ -5,14 +5,19 @@ services:
       dockerfile: Dockerfile
     container_name: mcp-playground-platform
     ports:
-      - "8000:8000"
+      # Bind explicitly to loopback on the host for local single-user security
+      - "127.0.0.1:8000:8000"
     environment:
       - HOST=0.0.0.0
       - PORT=8000
+      - ALLOWED_HOSTS=localhost,127.0.0.1
+      - CORS_ORIGINS=http://127.0.0.1:8000,http://localhost:8000,http://127.0.0.1:3000,http://localhost:3000
       - DEFAULT_EXECUTION_MODE=offline
+      - ALLOW_DEMO_RESET=false
       - LLM_PROVIDER=openai
       - LLM_MODEL=gpt-4o-mini
-      # - LLM_API_KEY=sk-... (optional, can also be configured via Web UI Settings)
+      # - MCP_ADMIN_TOKEN=... (set strong secret for admin/settings operations)
+      # - LLM_API_KEY=... (optional server-side credential for Live AI Mode)
     volumes:
       # Persist SQLite database across container restarts
       - ./data:/app/data

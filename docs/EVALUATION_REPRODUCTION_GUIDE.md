@@ -14,11 +14,10 @@ cd frontend; npm ci; npm run build; cd ..
 
 ## 2. Run Automated Tests & Coverage
 ```powershell
-# Complete test suite + full production Python coverage (excludes tests/scripts)
-python -m pytest -v --cov=server --cov=src --cov=bridge --cov=config --cov-branch --cov-report=term-missing
-
-# Core MCP Server scope only (server.py and src/)
-python -m pytest -q --cov=server --cov=src --cov-branch --cov-report=term-missing
+# Exact Coverage JSON Generation (accurate statement & branch metrics)
+python -m coverage run --branch --source=server,src,bridge,config -m pytest -v
+python -m coverage json -o coverage_full.json
+python -m coverage report --show-missing
 ```
 
 ## 3. Run Frontend Build & Lint Checks
@@ -43,19 +42,15 @@ Outputs are written to `evaluation/e2e_verification_results.json`.
 ## 6. Run Live LLM Evaluation (Optional — Requires API Key or Ollama)
 Create a gitignored `.env` file (or export variables in shell):
 
-**OpenAI example:**
+**OpenAI example (leave `LLM_BASE_URL`/`LLM_MODEL` unset for provider defaults):**
 ```env
 LLM_PROVIDER=openai
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_MODEL=gpt-4o-mini
 LLM_API_KEY=sk-your-key-here
 ```
 
-**Anthropic example:**
+**Anthropic example (defaults cleanly to `https://api.anthropic.com/v1` and `claude-sonnet-4-20250514`):**
 ```env
 LLM_PROVIDER=anthropic
-LLM_BASE_URL=https://api.anthropic.com/v1
-LLM_MODEL=claude-3-5-sonnet-20241022
 LLM_API_KEY=sk-ant-your-key-here
 ```
 
