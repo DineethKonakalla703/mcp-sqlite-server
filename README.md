@@ -85,13 +85,13 @@ Copy `.env.example` to `.env` (never commit `.env` or real API keys):
 | `HOST` | `127.0.0.1` | Loopback bind address for local security (`0.0.0.0` in container only with `127.0.0.1:8000:8000` host publish) |
 | `DB_PATH` | `data/tasks.db` | SQLite database file path |
 | `DEFAULT_EXECUTION_MODE` | `offline` | Default chat mode (`offline` or `live_ai`) |
-| `MCP_ADMIN_TOKEN` | *(auto-generated ephemeral)* | Local admin token required (`X-Admin-Token`) for `/api/system/settings` and demo reset |
+| `MCP_ADMIN_TOKEN` | *(auto-generated ephemeral)* | Local admin token required (`X-Admin-Token`) for `/api/system/settings`, `/api/system/metrics`, `/api/database/*`, and demo reset |
 | `ALLOW_DEMO_RESET` | `false` | Must be explicitly `true` (plus `confirm=true` and admin auth) to reset DB |
 | `ALLOWED_HOSTS` | `127.0.0.1,localhost,[::1]` | Allowed `Host` headers (anti-DNS-rebinding guard) |
 | `CORS_ORIGINS` | Localhost dev ports | Comma-separated allowed browser origins |
 | `LLM_PROVIDER` | `openai` | `openai`, `anthropic`, `groq`, `ollama`, or `custom` |
 | `LLM_BASE_URL` | *(provider-specific)* | Explicitly resolved per selected provider (`PROVIDER_DEFAULTS`); never leaks OpenAI URL into Anthropic |
-| `LLM_MODEL` | *(provider-specific)* | OpenAI `gpt-4o-mini`, Anthropic `claude-sonnet-4-20250514`, Groq `llama-3.3-70b-versatile`, Ollama `llama3.1` |
+| `LLM_MODEL` | *(provider-specific)* | OpenAI `gpt-4o-mini`, Anthropic `claude-sonnet-5-5`, Groq `llama-3.3-70b-versatile`, Ollama `llama3.1` |
 | `LLM_API_KEY` | *(empty)* | Server-side secret key (never exposed in API responses; cleared on provider/destination switch) |
 | `APPROVAL_TTL_SECONDS` | `300.0` | Expiration window for pending write approvals |
 | `MCP_TOOL_TIMEOUT_SECONDS` | `15.0` | Per-tool stdio execution timeout |
@@ -141,12 +141,12 @@ docker compose up --build
 
 ## 7. Testing & Verified Metrics
 
-- **Automated Test Suite:** **133 Pytest tests passing (100% pass rate, 0 failed, 0 skipped)** covering SQLite ACID transactions, SQL injection & fuzzing, Pydantic v2 validation, in-process & real stdio MCP protocol error propagation (`mcp==2.3.0`), F1–F9 audit rectifications, MCP subprocess crash recovery, multi-step mocked agent loops, session-bound approval security gates, FastAPI integration tests, and **1 headless Chromium Playwright E2E test**.
+- **Automated Test Suite:** **137 Pytest tests passing (100% pass rate, 0 failed, 0 skipped)** covering SQLite ACID transactions, SQL injection & fuzzing, Pydantic v2 validation, in-process & real stdio MCP protocol error propagation (`mcp==2.3.0`), F1–F9 and D1/D4/D8 audit rectifications, single-owner Uvicorn + stdio subprocess crash recovery, read endpoint session/admin authorization, child env secret isolation, multi-step mocked agent loops, session-bound approval security gates, FastAPI integration tests, and **1 headless Chromium Playwright E2E test**.
 - **Measured Code Coverage (`coverage.py json`, statement & exact branch `covered_branches / num_branches`):**
   - **Core MCP Server (`server.py`, `src/`):** **92.89% statement coverage** (`444/478`), **88.75% branch coverage** (`71/80`).
-  - **Full Production Codebase (`server.py`, `src/`, `bridge/`, `config.py`):** **86.43% statement coverage** (`1,892/2,189`), **70.07% branch coverage** (`426/608`; `182` missed branches including `140` partial branches), **82.87%** combined.
-  - *(Verified on Windows with Python 3.12.10; Python 3.13 has not been tested on the rectified implementation.)*
-- **Frontend & Browser E2E:** `tsc -b && vite build` succeeds (`2.52s`, `0` errors); `oxlint` reports `0` errors (`17` unused-import warnings); Playwright headless Chromium verified 8 end-to-end UI/MCP flows against the live FastAPI + stdio server (`Tool Explorer` schemas & enums, read execution, pending approval state, approve/reject DB integrity, `AI Chat`, and `Settings` admin guard).
+  - **Full Production Codebase (`server.py`, `src/`, `bridge/`, `config.py`):** **85.57% statement coverage** (`2,004/2,342`), **70.03% branch coverage** (`465/664`; `199` missed branches including `147` partial branches), **82.14%** combined.
+  - *(Verified locally on Windows 10/11 with Python 3.12.10; Python 3.13 and live external Anthropic `claude-sonnet-5-5` execution remain unverified locally.)*
+- **Frontend & Browser E2E:** `tsc -b && vite build` succeeds (`1.58s`, `0` errors); `oxlint` reports `0` errors (`17` unused-import warnings); Playwright headless Chromium verified 8 end-to-end UI/MCP flows against the live FastAPI + stdio server (`Tool Explorer` schemas & enums, read execution, pending approval state, approve/reject DB integrity, `AI Chat`, `Database Explorer` admin lock/unlock, and `Settings` admin guard).
 - **60-Case Offline Deterministic Evaluation:** `75.00%` (`45/60`) tool selection accuracy, `73.33%` (`44/60`) overall completion, `0.00%` (`0/15`) multi-step completion (single-turn regex limitation), `93.33%` (`14/15`) invalid/adversarial handling, `100.0%` approval compliance, `100.0%` unauthorized mutation prevention within evaluated cases, `15.27 ms` mean / `12.23 ms` median / `32.35 ms` P95 latency.
 - **Runtime E2E Verification (`9/9` Scenarios Pass):** Live Uvicorn + built React SPA + stdio MCP Server + SQLite verified across read, approved write + replay block (`409`), simulated localhost OpenAI-compatible multi-step workflow across approval resume, SQLi refusal, rejected write, `not_found`/`database_error` `is_error=True` propagation, and upstream LLM `502` failure without offline fallback.
 - **Not Yet Verified:** Docker container startup (Docker Desktop daemon offline locally) and live external LLM evaluation (**Pending external API credentials / Ollama runtime**; no synthetic live LLM metrics fabricated).

@@ -11,7 +11,20 @@ import {
 const BASE_URL = ''
 
 let activeCsrfToken = ''
+let activeAdminToken = ''
 let sessionInitPromise: Promise<string> | null = null
+
+export function setAdminToken(token: string): void {
+  activeAdminToken = token.trim()
+}
+
+export function getAdminToken(): string {
+  return activeAdminToken
+}
+
+function getAdminHeaders(): Record<string, string> {
+  return activeAdminToken ? { 'X-Admin-Token': activeAdminToken } : {}
+}
 
 export async function ensureSession(): Promise<string> {
   if (activeCsrfToken) return activeCsrfToken
@@ -51,8 +64,12 @@ export async function fetchHealth(): Promise<any> {
   return res.json()
 }
 
-export async function fetchMetrics(): Promise<DashboardMetrics> {
-  const res = await fetch(`${BASE_URL}/api/system/metrics`, { credentials: 'same-origin' })
+export async function fetchMetrics(adminToken?: string): Promise<DashboardMetrics> {
+  const tok = (adminToken ?? activeAdminToken).trim()
+  const res = await fetch(`${BASE_URL}/api/system/metrics`, {
+    credentials: 'same-origin',
+    headers: tok ? { 'X-Admin-Token': tok } : {},
+  })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch metrics'))
   return res.json()
 }
@@ -166,8 +183,12 @@ export async function fetchExecutionById(id: string): Promise<{ execution: Execu
   return res.json()
 }
 
-export async function fetchDatabaseOverview(): Promise<DatabaseOverview> {
-  const res = await fetch(`${BASE_URL}/api/database/overview`, { credentials: 'same-origin' })
+export async function fetchDatabaseOverview(adminToken?: string): Promise<DatabaseOverview> {
+  const tok = (adminToken ?? activeAdminToken).trim()
+  const res = await fetch(`${BASE_URL}/api/database/overview`, {
+    credentials: 'same-origin',
+    headers: tok ? { 'X-Admin-Token': tok } : {},
+  })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch database overview'))
   return res.json()
 }
@@ -176,19 +197,26 @@ export async function fetchTableRecords(
   table_name: string,
   limit = 25,
   offset = 0,
-  search?: string
+  search?: string,
+  adminToken?: string
 ): Promise<{ table: string; total: number; limit: number; offset: number; rows: any[] }> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
   if (search) params.append('search', search)
+  const tok = (adminToken ?? activeAdminToken).trim()
   const res = await fetch(`${BASE_URL}/api/database/tables/${table_name}?${params.toString()}`, {
     credentials: 'same-origin',
+    headers: tok ? { 'X-Admin-Token': tok } : {},
   })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch table records'))
   return res.json()
 }
 
-export async function fetchSettings(): Promise<SettingsData> {
-  const res = await fetch(`${BASE_URL}/api/system/settings`, { credentials: 'same-origin' })
+export async function fetchSettings(adminToken?: string): Promise<SettingsData> {
+  const tok = (adminToken ?? activeAdminToken).trim()
+  const res = await fetch(`${BASE_URL}/api/system/settings`, {
+    credentials: 'same-origin',
+    headers: tok ? { 'X-Admin-Token': tok } : getAdminHeaders(),
+  })
   if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to fetch settings'))
   return res.json()
 }

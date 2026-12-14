@@ -10,6 +10,8 @@ import { DashboardMetrics } from '../types'
 
 interface NavbarProps {
   metrics: DashboardMetrics | null
+  health: { mcp_server_connected?: boolean; uptime_seconds?: number } | null
+  chatMode: 'offline' | 'live_ai'
   activeTab: string
   onRefresh: () => void
   isRefreshing: boolean
@@ -17,6 +19,8 @@ interface NavbarProps {
 
 export const Navbar: React.FC<NavbarProps> = ({
   metrics,
+  health,
+  chatMode,
   activeTab,
   onRefresh,
   isRefreshing,
@@ -71,15 +75,21 @@ export const Navbar: React.FC<NavbarProps> = ({
         <div className="flex items-center space-x-2 bg-slate-950 px-3 py-1.5 rounded-full border border-slate-800 text-xs">
           <span
             className={`w-2 h-2 rounded-full ${
-              metrics?.server_connected ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'
+              (health?.mcp_server_connected ?? metrics?.server_connected)
+                ? 'bg-emerald-500 animate-pulse'
+                : 'bg-rose-500'
             }`}
           />
           <span className="text-slate-300 font-medium">
-            {metrics?.server_connected ? 'MCP Server Active' : 'Disconnected'}
+            {(health?.mcp_server_connected ?? metrics?.server_connected)
+              ? 'MCP Server Active'
+              : 'Disconnected'}
           </span>
           <span className="text-slate-600">|</span>
           <span className="text-slate-400 font-mono text-[11px]">
-            {metrics?.uptime_seconds ? `${metrics.uptime_seconds}s uptime` : 'stdio'}
+            {(health?.uptime_seconds ?? metrics?.uptime_seconds)
+              ? `${health?.uptime_seconds ?? metrics?.uptime_seconds}s uptime`
+              : 'stdio'}
           </span>
         </div>
 
@@ -87,7 +97,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         <div className="flex items-center space-x-1.5 bg-indigo-950/60 px-3 py-1.5 rounded-full border border-indigo-800/50 text-xs">
           <Zap className="w-3.5 h-3.5 text-indigo-400" />
           <span className="text-indigo-200 font-medium">
-            {metrics?.active_mode === 'live_ai'
+            {(metrics?.active_mode ?? chatMode) === 'live_ai'
               ? `Live AI (${metrics?.llm_provider || 'llm'}: ${metrics?.llm_model || 'configured'})`
               : 'Offline Rule Mode (Non-LLM)'}
           </span>

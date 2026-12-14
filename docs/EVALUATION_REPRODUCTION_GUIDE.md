@@ -48,7 +48,7 @@ LLM_PROVIDER=openai
 LLM_API_KEY=sk-your-key-here
 ```
 
-**Anthropic example (defaults cleanly to `https://api.anthropic.com/v1` and `claude-sonnet-4-20250514`):**
+**Anthropic example (defaults cleanly to `https://api.anthropic.com/v1` and `claude-sonnet-5-5`, replacing retired `claude-sonnet-4-20250514`):**
 ```env
 LLM_PROVIDER=anthropic
 LLM_API_KEY=sk-ant-your-key-here

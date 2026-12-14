@@ -4,6 +4,7 @@ import {
   Filter,
   Key,
   Layers,
+  Lock,
   RefreshCw,
   Search,
   Table as TableIcon,
@@ -13,17 +14,23 @@ import { fetchDatabaseOverview, fetchTableRecords } from '../api'
 
 interface DatabaseExplorerViewProps {
   overview: DatabaseOverview | null
+  adminToken: string
+  onAdminTokenChange: (token: string) => void
   onRefreshOverview: () => void
 }
 
 export const DatabaseExplorerView: React.FC<DatabaseExplorerViewProps> = ({
   overview,
+  adminToken,
+  onAdminTokenChange,
   onRefreshOverview,
 }) => {
   const [selectedTable, setSelectedTable] = useState<string>('tasks')
   const [records, setRecords] = useState<any[]>([])
   const [totalCount, setTotalCount] = useState<number>(0)
   const [search, setSearch] = useState('')
+  const [tokenInput, setTokenInput] = useState(adminToken)
+  const [authError, setAuthError] = useState<string | null>(null)
   const [limit] = useState(25)
   const [offset, setOffset] = useState(0)
   const [isLoading, setIsLoading] = useState(false)
@@ -31,18 +38,24 @@ export const DatabaseExplorerView: React.FC<DatabaseExplorerViewProps> = ({
 
   const loadRecords = useCallback(
     async (tableName: string, currentOffset = 0, currentSearch = '') => {
+      if (!adminToken.trim()) {
+        setRecords([])
+        setTotalCount(0)
+        return
+      }
       setIsLoading(true)
+      setAuthError(null)
       try {
-        const data = await fetchTableRecords(tableName, limit, currentOffset, currentSearch)
+        const data = await fetchTableRecords(tableName, limit, currentOffset, currentSearch, adminToken)
         setRecords(data.rows)
         setTotalCount(data.total)
-      } catch (err) {
-        console.error('Error fetching table records:', err)
+      } catch (err: any) {
+        setAuthError(err.message || 'Authorization required to inspect database tables.')
       } finally {
         setIsLoading(false)
       }
     },
-    [limit]
+    [limit, adminToken]
   )
 
   useEffect(() => {
@@ -51,6 +64,22 @@ export const DatabaseExplorerView: React.FC<DatabaseExplorerViewProps> = ({
     }, 0)
     return () => clearTimeout(timer)
   }, [selectedTable, loadRecords])
+
+  const handleUnlockDb = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const tok = tokenInput.trim()
+    if (!tok) {
+      setAuthError('MCP_ADMIN_TOKEN is required to inspect database tables.')
+      return
+    }
+    setAuthError(null)
+    try {
+      await fetchTableRecords(selectedTable, 1, 0, '', tok)
+      onAdminTokenChange(tok)
+    } catch (err: any) {
+      setAuthError(err.message || 'Invalid admin token.')
+    }
+  }
 
   const handleSelectTable = (tName: string) => {
     setSelectedTable(tName)
@@ -65,6 +94,38 @@ export const DatabaseExplorerView: React.FC<DatabaseExplorerViewProps> = ({
   }
 
   const tableMeta = overview?.tables[selectedTable]
+
+  if (!adminToken.trim()) {
+    return (
+      <div className="max-w-lg mx-auto mt-12 bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4 shadow-xl">
+        <div className="flex items-center space-x-2 text-amber-400">
+          <Lock className="w-5 h-5" />
+          <h3 className="text-sm font-bold text-white">Protected Database Explorer</h3>
+        </div>
+        <p className="text-xs text-slate-300 leading-relaxed">
+          Database tables and aggregate system telemetry require local admin authorization (<code className="text-indigo-300 font-mono">MCP_ADMIN_TOKEN</code>). Anonymous sessions cannot inspect SQLite records directly.
+        </p>
+        <form onSubmit={handleUnlockDb} className="space-y-3">
+          <input
+            type="password"
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+            placeholder="Paste MCP_ADMIN_TOKEN"
+            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500 font-mono"
+          />
+          {authError && (
+            <div className="text-xs text-rose-400">{authError}</div>
+          )}
+          <button
+            type="submit"
+            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+          >
+            Unlock Database Explorer
+          </button>
+        </form>
+      </div>
+    )
+  }
 
   return (
     <div className="space-y-5">

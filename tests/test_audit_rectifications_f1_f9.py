@@ -225,7 +225,7 @@ def test_f2_provider_defaults_and_switching_isolation(monkeypatch):
     # Anthropic-only config uses Anthropic endpoint and modern non-retired default
     anth_p = LiveAIProvider(provider="anthropic", api_key="sk-ant-test123456")
     assert anth_p.base_url == "https://api.anthropic.com/v1"
-    assert anth_p.model == "claude-sonnet-4-20250514"
+    assert anth_p.model == "claude-sonnet-5-5"
     assert "20241022" not in anth_p.model
 
     # Local Ollama works without API key
@@ -258,7 +258,7 @@ def test_f2_provider_defaults_and_switching_isolation(monkeypatch):
     orch.update_settings(provider="anthropic")
     assert orch.live_provider.provider == "anthropic"
     assert orch.live_provider.base_url == "https://api.anthropic.com/v1"
-    assert orch.live_provider.model == "claude-sonnet-4-20250514"
+    assert orch.live_provider.model == "claude-sonnet-5-5"
     assert orch.live_provider.api_key == ""
 
 
@@ -489,7 +489,7 @@ def test_f5_multi_tool_rejection_supplies_results_for_all_call_ids(monkeypatch, 
                     "llm_provider": "anthropic",
                     "llm_api_key": "sk-ant-testkey1234567890",
                     "llm_base_url": f"http://127.0.0.1:{port}/v1",
-                    "llm_model": "claude-sonnet-4-20250514",
+                    "llm_model": "claude-sonnet-5-5",
                 },
             ).status_code == 200
 

@@ -18,13 +18,18 @@ import {
   ensureSession,
   fetchDatabaseOverview,
   fetchExecutions,
+  fetchHealth,
   fetchMetrics,
   fetchTools,
+  getAdminToken,
+  setAdminToken,
 } from './api'
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabType>('overview')
   const [chatMode, setChatMode] = useState<'offline' | 'live_ai'>('offline')
+  const [adminToken, setAdminTokenState] = useState('')
+  const [health, setHealth] = useState<{ mcp_server_connected?: boolean; uptime_seconds?: number } | null>(null)
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null)
   const [tools, setTools] = useState<MCPTool[]>([])
   const [executions, setExecutions] = useState<ExecutionRecord[]>([])
@@ -32,18 +37,21 @@ export function App() {
   const [dbOverview, setDbOverview] = useState<DatabaseOverview | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
 
-  const refreshAllData = useCallback(async () => {
+  const refreshAllData = useCallback(async (tokenOverride?: string) => {
     setIsRefreshing(true)
     try {
       await ensureSession().catch(() => null)
-      const [m, t, e, db] = await Promise.all([
-        fetchMetrics().catch(() => null),
+      const tok = (tokenOverride ?? getAdminToken()).trim()
+      const [h, m, t, e, db] = await Promise.all([
+        fetchHealth().catch(() => null),
+        tok ? fetchMetrics(tok).catch(() => null) : Promise.resolve(null),
         fetchTools().catch(() => ({ tools: [], count: 0 })),
         fetchExecutions(50).catch(() => ({ executions: [], count: 0 })),
-        fetchDatabaseOverview().catch(() => null),
+        tok ? fetchDatabaseOverview(tok).catch(() => null) : Promise.resolve(null),
       ])
 
-      if (m) setMetrics(m)
+      if (h) setHealth(h)
+      setMetrics(m)
       if (t) setTools(t.tools)
       if (e) {
         setExecutions(e.executions)
@@ -51,11 +59,23 @@ export function App() {
           setCurrentExecution((prev) => prev ?? e.executions[0])
         }
       }
-      if (db) setDbOverview(db)
+      setDbOverview(db)
     } finally {
       setIsRefreshing(false)
     }
   }, [])
+
+  const handleUpdateAdminToken = (nextToken: string) => {
+    const trimmed = nextToken.trim()
+    setAdminToken(trimmed)
+    setAdminTokenState(trimmed)
+    if (trimmed) {
+      void refreshAllData(trimmed)
+    } else {
+      setMetrics(null)
+      setDbOverview(null)
+    }
+  }
 
   useEffect(() => {
     const initialTimer = setTimeout(() => {
@@ -92,8 +112,10 @@ export function App() {
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <Navbar
           metrics={metrics}
+          health={health}
+          chatMode={chatMode}
           activeTab={activeTab}
-          onRefresh={refreshAllData}
+          onRefresh={() => void refreshAllData()}
           isRefreshing={isRefreshing}
         />
 
@@ -136,7 +158,9 @@ export function App() {
             {activeTab === 'database' && (
               <DatabaseExplorerView
                 overview={dbOverview}
-                onRefreshOverview={refreshAllData}
+                adminToken={adminToken}
+                onAdminTokenChange={handleUpdateAdminToken}
+                onRefreshOverview={() => void refreshAllData()}
               />
             )}
 
@@ -148,7 +172,11 @@ export function App() {
             )}
 
             {activeTab === 'settings' && (
-              <SettingsView onRefreshAll={refreshAllData} />
+              <SettingsView
+                adminToken={adminToken}
+                onAdminTokenChange={handleUpdateAdminToken}
+                onRefreshAll={() => void refreshAllData()}
+              />
             )}
           </div>
         </main>

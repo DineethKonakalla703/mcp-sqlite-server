@@ -29,13 +29,13 @@ All 8 tools are registered in [server.py](../server.py), implemented in [src/too
 | `GET` | `/api/approvals` | Inspect pending/resolved approvals for caller's session | Authenticated session cookie; omits internal `resume_context` |
 | `POST` | `/api/approvals/{approval_id}/approve` | Approve & execute pending write (+ resume multi-step LLM) | Cookie+CSRF + session binding (`403`), TTL (`410`), single-use lock (`409`), digest (`400`) |
 | `POST` | `/api/approvals/{approval_id}/reject` | Reject pending write without mutating SQLite | Cookie+CSRF + session binding (`403`), single-use lock (`409`) |
-| `GET` | `/api/inspector/executions` | Recent telemetry traces | Sensitive tokens/keys redacted |
-| `GET` | `/api/inspector/executions/{execution_id}` | Single trace (`jsonrpc_request`, `jsonrpc_response`, `steps`) | Returns `404` if missing |
-| `GET` | `/api/database/overview` | Read-only schema metadata & row counts | SQLite `?mode=ro` URI |
-| `GET` | `/api/database/tables/{table_name}` | Paginated records with search for allowed tables | Table allowlist (`tasks`, `projects`, `task_projects`), escaped `LIKE` |
-| `POST` | `/api/system/session` | Issue server-signed `HttpOnly; SameSite=Strict` cookie + CSRF token | `Origin` header validation |
-| `GET` | `/api/system/health` | Active bridge + `send_ping()` MCP subprocess health & DB status | Reports `"degraded"` if child exited + `reconnect_count` |
-| `GET` | `/api/system/metrics` | Live tool execution counts & DB task counts | Read-only SQLite + in-memory metrics |
-| `GET` | `/api/system/settings` | Current mode & boolean key/endpoint indicators | Never returns raw or partial API key characters (`sk-...`) |
+| `GET` | `/api/inspector/executions` | Recent telemetry traces | Authenticated `mcp_session` cookie required (`401` anon); strictly filtered to caller's session |
+| `GET` | `/api/inspector/executions/{execution_id}` | Single trace (`jsonrpc_request`, `jsonrpc_response`, `steps`) | Authenticated `mcp_session` cookie required; `404` if missing or owned by another session |
+| `GET` | `/api/database/overview` | Read-only schema metadata & row counts | Requires `X-Admin-Token` (`MCP_ADMIN_TOKEN`); `401` without admin auth; SQLite `?mode=ro` URI |
+| `GET` | `/api/database/tables/{table_name}` | Paginated records with search for allowed tables | Requires `X-Admin-Token` (`MCP_ADMIN_TOKEN`); table allowlist (`tasks`, `projects`, `task_projects`), escaped `LIKE` |
+| `POST` | `/api/system/session` | Issue server-signed `HttpOnly; SameSite=Strict` cookie + CSRF token | `Origin` header validation (session ownership only; does not grant admin identity) |
+| `GET` | `/api/system/health` | Active bridge + single-owner `send_ping()` MCP subprocess health | Reports `"degraded"` if child exited + `reconnect_count`; omits host filesystem `database_path` |
+| `GET` | `/api/system/metrics` | Live tool execution counts, DB task counts & LLM mode metadata | Requires `X-Admin-Token` (`MCP_ADMIN_TOKEN`); `401` anonymous/session-only |
+| `GET` | `/api/system/settings` | Current mode & boolean key/endpoint indicators | Requires `X-Admin-Token` (`MCP_ADMIN_TOKEN`); never returns raw or partial API key characters (`sk-...`) |
 | `POST` | `/api/system/settings` | Update runtime mode/provider/model/base URL/key | Requires `X-Admin-Token` (`MCP_ADMIN_TOKEN`), validated `http(s)://` URL; clears stored key if provider/endpoint changes |
 | `POST` | `/api/system/reset-demo-data` | Re-seed initial SQLite demo dataset | Requires `X-Admin-Token`, explicit `{"confirm": true}`, AND `ALLOW_DEMO_RESET=true` (default `false`) |

@@ -13,21 +13,27 @@ import { SettingsData } from '../types'
 import { fetchSettings, resetDemoDatabase, updateSettings } from '../api'
 
 interface SettingsViewProps {
+  adminToken: string
+  onAdminTokenChange: (token: string) => void
   onRefreshAll: () => void
 }
 
 const PROVIDER_DEFAULTS: Record<string, { baseUrl: string; model: string }> = {
   openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-  anthropic: { baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
+  anthropic: { baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-5-5' },
   groq: { baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
   ollama: { baseUrl: 'http://localhost:11434/v1', model: 'llama3.1' },
   custom: { baseUrl: 'http://localhost:11434/v1', model: '' },
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ onRefreshAll }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  adminToken,
+  onAdminTokenChange,
+  onRefreshAll,
+}) => {
   const [settings, setSettings] = useState<SettingsData | null>(null)
   const [providerInput, setProviderInput] = useState('openai')
-  const [adminTokenInput, setAdminTokenInput] = useState('')
+  const [adminTokenInput, setAdminTokenInput] = useState(adminToken)
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [modelInput, setModelInput] = useState('gpt-4o-mini')
   const [baseUrlInput, setBaseUrlInput] = useState('https://api.openai.com/v1')
@@ -38,7 +44,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefreshAll }) => {
   const [showResetConfirm, setShowResetConfirm] = useState(false)
 
   useEffect(() => {
-    fetchSettings()
+    if (!adminToken.trim()) {
+      return
+    }
+    fetchSettings(adminToken)
       .then((data) => {
         setSettings(data)
         setModeInput(data.mode as 'offline' | 'live_ai')
@@ -46,8 +55,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefreshAll }) => {
         setModelInput(data.llm_model)
         setBaseUrlInput(data.llm_base_url)
       })
-      .catch((err) => console.error(err))
-  }, [])
+      .catch((err) => setMessage(`Error: ${err.message}`))
+  }, [adminToken])
+
+  const effectiveSettings = adminToken.trim() ? settings : null
+
+  const handleUnlockRead = async () => {
+    const tok = adminTokenInput.trim()
+    if (!tok) {
+      setMessage('Error: Admin token (MCP_ADMIN_TOKEN) is required to view protected settings.')
+      return
+    }
+    setMessage(null)
+    try {
+      const data = await fetchSettings(tok)
+      setSettings(data)
+      setModeInput(data.mode as 'offline' | 'live_ai')
+      setProviderInput(data.llm_provider || 'openai')
+      setModelInput(data.llm_model)
+      setBaseUrlInput(data.llm_base_url)
+      onAdminTokenChange(tok)
+      setMessage('Admin settings unlocked.')
+    } catch (err: any) {
+      setMessage(`Error: ${err.message}`)
+    }
+  }
 
   const handleProviderChange = (nextProvider: string) => {
     setProviderInput(nextProvider)
@@ -80,7 +112,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefreshAll }) => {
       }
 
       await updateSettings(payload, adminTokenInput.trim())
-      const updated = await fetchSettings()
+      onAdminTokenChange(adminTokenInput.trim())
+      const updated = await fetchSettings(adminTokenInput.trim())
       setSettings(updated)
       setApiKeyInput('')
       setMessage('Settings saved successfully.')
@@ -176,10 +209,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefreshAll }) => {
               <span>LLM Provider Settings</span>
             </h4>
             <span className="text-[10px] font-mono">
-              {settings?.credential_status === 'configured' ? (
+              {effectiveSettings?.credential_status === 'configured' ? (
                 <span className="text-emerald-400">Server Credential: Configured (Masked)</span>
-              ) : settings?.llm_endpoint_configured ? (
+              ) : effectiveSettings?.llm_endpoint_configured ? (
                 <span className="text-sky-400">Local Endpoint Active (No Key Set)</span>
+              ) : !adminToken.trim() ? (
+                <span className="text-amber-400">Locked (Unlock with MCP_ADMIN_TOKEN)</span>
               ) : (
                 <span className="text-slate-500">Credential: Not Set</span>
               )}
@@ -208,7 +243,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefreshAll }) => {
                 type="text"
                 value={modelInput}
                 onChange={(e) => setModelInput(e.target.value)}
-                placeholder="gpt-4o-mini, claude-sonnet-4-20250514"
+                placeholder="gpt-4o-mini, claude-sonnet-5-5"
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500 font-mono"
               />
             </div>
@@ -242,15 +277,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefreshAll }) => {
             <div className="space-y-1.5">
               <label className="text-[11px] text-slate-300 font-medium flex items-center space-x-1">
                 <Lock className="w-3 h-3 text-amber-400" />
-                <span>Local Admin Token (required to save settings)</span>
+                <span>Local Admin Token (required to view &amp; save settings)</span>
               </label>
-              <input
-                type="password"
-                value={adminTokenInput}
-                onChange={(e) => setAdminTokenInput(e.target.value)}
-                placeholder="Paste MCP_ADMIN_TOKEN"
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500 font-mono"
-              />
+              <div className="flex space-x-2">
+                <input
+                  type="password"
+                  value={adminTokenInput}
+                  onChange={(e) => setAdminTokenInput(e.target.value)}
+                  placeholder="Paste MCP_ADMIN_TOKEN"
+                  className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500 font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleUnlockRead}
+                  className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
+                >
+                  Unlock Settings
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -281,7 +325,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefreshAll }) => {
             <h3 className="text-xs font-bold uppercase tracking-wider">Demo Data Management</h3>
           </div>
           <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
-            {settings?.allow_demo_reset ? 'ALLOW_DEMO_RESET=true' : 'Disabled (ALLOW_DEMO_RESET=false)'}
+            {effectiveSettings
+              ? effectiveSettings.allow_demo_reset
+                ? 'ALLOW_DEMO_RESET=true'
+                : 'Disabled (ALLOW_DEMO_RESET=false)'
+              : 'Locked (ALLOW_DEMO_RESET=false default)'}
           </span>
         </div>
 
@@ -289,7 +337,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefreshAll }) => {
           Resetting the database is disabled by default (<code className="text-indigo-300 font-mono">ALLOW_DEMO_RESET=false</code>) and requires both <code className="text-indigo-300 font-mono">MCP_ADMIN_TOKEN</code> and explicit confirmation.
         </p>
 
-        {settings?.allow_demo_reset ? (
+        {effectiveSettings?.allow_demo_reset ? (
           showResetConfirm ? (
             <div className="p-4 bg-slate-950 rounded-xl border border-rose-800/80 space-y-3">
               <p className="text-xs text-rose-300 font-semibold">

@@ -1,4 +1,4 @@
-"""Official Python MCP Client Manager for stdio-based MCP Server."""
+"""Official Python MCP Client Manager with single-owner stdio session lifecycle."""
 
 import asyncio
 import copy
@@ -11,7 +11,7 @@ import uuid
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -30,6 +30,40 @@ from bridge.config import (
 from bridge.security import redact_sensitive_data
 
 logger = logging.getLogger("mcp_bridge.client")
+
+# Only pass runtime OS variables needed by Python/SQLite; exclude LLM/admin/session secrets
+ALLOWED_CHILD_ENV_VARS = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "PYTHONIOENCODING",
+    "VIRTUAL_ENV",
+    "PYTEST_CURRENT_TEST",
+)
+
+
+def build_mcp_subprocess_env(db_path: Path) -> Dict[str, str]:
+    """Construct a minimal allowlisted environment for the MCP stdio child process."""
+    child_env: Dict[str, str] = {}
+    for var in ALLOWED_CHILD_ENV_VARS:
+        val = os.environ.get(var)
+        if val is not None:
+            child_env[var] = val
+
+    child_env["PYTHONUNBUFFERED"] = "1"
+    child_env["DB_PATH"] = str(db_path)
+    child_env["PYTHONPATH"] = str(PROJECT_ROOT)
+    child_env["LOG_LEVEL"] = os.getenv("LOG_LEVEL", "INFO")
+    return child_env
 
 
 def extract_tool_definition(tool_obj: Any) -> Dict[str, Any]:
@@ -73,6 +107,7 @@ class MCPExecutionRecord:
         user_request: str = "",
         intent: str = "",
         mode: str = "manual",
+        session_id: Optional[str] = None,
     ):
         self.execution_id = execution_id
         self.request_id = request_id
@@ -81,6 +116,7 @@ class MCPExecutionRecord:
         self.user_request = redact_sensitive_data(user_request)
         self.intent = intent
         self.mode = mode  # "manual", "offline", "live_ai"
+        self.session_id = session_id
         self.timestamp = datetime.now(timezone.utc).isoformat()
         self.start_time: float = 0.0
         self.end_time: float = 0.0
@@ -127,7 +163,7 @@ class MCPExecutionRecord:
 
 
 class MCPClientManager:
-    """Manages lifecycle, health probing, bounded recovery, and execution of the stdio MCP server."""
+    """Manages a single-owner background task for stdio MCP subprocess lifecycle and RPC calls."""
 
     def __init__(
         self,
@@ -144,8 +180,9 @@ class MCPClientManager:
         self.max_reconnect_attempts = max_reconnect_attempts
         self.session: Optional[ClientSession] = None
         self._exit_stack: Optional[AsyncExitStack] = None
-        self._lock = asyncio.Lock()
-        self._reconnect_lock = asyncio.Lock()
+        self._owner_task: Optional[asyncio.Task] = None
+        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._cmd_queue: Optional[asyncio.Queue] = None
         self._request_counter = 100
         self._executions: List[MCPExecutionRecord] = []
         self._start_timestamp = 0.0
@@ -178,40 +215,80 @@ class MCPClientManager:
         return self._reconnect_count
 
     @property
+    def owner_task(self) -> Optional[asyncio.Task]:
+        return self._owner_task
+
+    @property
     def uptime_seconds(self) -> float:
         if not self._start_timestamp or not self.is_connected:
             return 0.0
         return round(time.time() - self._start_timestamp, 1)
 
-    async def _cleanup_dead_session_locked(self, reason: str) -> None:
-        """Close broken stdio transport/session safely and reset readiness state."""
+    def _ensure_owner_running(self) -> None:
+        """Start the single session-owning background task on the active running event loop."""
+        loop = asyncio.get_running_loop()
+        if (
+            self._owner_task is not None
+            and not self._owner_task.done()
+            and self._owner_loop is loop
+            and self._cmd_queue is not None
+        ):
+            return
+
+        # Reset stale loop references safely (fresh queue bound to current loop)
+        self._cmd_queue = asyncio.Queue()
+        self._owner_loop = loop
+        self._owner_task = loop.create_task(
+            self._session_owner_loop(),
+            name="mcp-stdio-session-owner",
+        )
+
+    async def _submit_command(
+        self,
+        op: str,
+        payload: Any = None,
+        wait_timeout: Optional[float] = None,
+    ) -> Any:
+        """Submit a serialized command to the single MCP session-owning task."""
+        self._ensure_owner_running()
+        assert self._cmd_queue is not None
+        assert self._owner_loop is not None
+
+        fut: asyncio.Future = self._owner_loop.create_future()
+        await self._cmd_queue.put((op, payload, fut))
+        if wait_timeout is not None:
+            async with asyncio.timeout(wait_timeout):
+                return await fut
+        return await fut
+
+    async def _cleanup_dead_session_in_owner(
+        self,
+        reason: str,
+        clear_error: bool = False,
+    ) -> None:
+        """Close the stdio transport/session strictly inside the owning background task."""
         self._is_ready = False
-        self._last_connection_error = reason
+        self._last_connection_error = None if clear_error else reason
         self._start_timestamp = 0.0
         self.session = None
         stack = self._exit_stack
         self._exit_stack = None
         if stack is not None:
             try:
-                await stack.aclose()
+                async with asyncio.timeout(5.0):
+                    await stack.aclose()
             except Exception as exc:
-                logger.warning(f"Cleanup after dead MCP session raised: {exc}")
+                logger.warning(f"Cleanup after MCP session termination raised: {exc}")
 
-    async def _start_locked(self) -> None:
-        """Internal start routine executed while holding self._lock."""
+    async def _start_in_owner(self) -> None:
+        """Enter stdio_client and ClientSession exclusively inside the owning task."""
         if self._is_ready and self.session is not None:
             return
 
-        logger.info("Starting stdio MCP client manager...")
+        logger.info("Starting stdio MCP client manager in dedicated owner task...")
         exit_stack = AsyncExitStack()
         try:
-            env = {
-                **os.environ,
-                "PYTHONUNBUFFERED": "1",
-                "DB_PATH": str(self.db_path),
-                "PYTHONPATH": str(PROJECT_ROOT),
-            }
-
+            env = build_mcp_subprocess_env(self.db_path)
             server_params = StdioServerParameters(
                 command=MCP_PYTHON_EXE,
                 args=[str(MCP_SERVER_SCRIPT)],
@@ -219,29 +296,20 @@ class MCPClientManager:
                 cwd=str(PROJECT_ROOT),
             )
 
-            read_stream, write_stream = await asyncio.wait_for(
-                exit_stack.enter_async_context(stdio_client(server_params, errlog=sys.stderr)),
-                timeout=self.init_timeout,
-            )
+            async with asyncio.timeout(self.init_timeout):
+                read_stream, write_stream = await exit_stack.enter_async_context(
+                    stdio_client(server_params, errlog=sys.stderr)
+                )
+                session = await exit_stack.enter_async_context(
+                    ClientSession(read_stream, write_stream)
+                )
+                init_result = await session.initialize()
+                logger.info(f"MCP Session initialized: {init_result}")
 
-            session = await asyncio.wait_for(
-                exit_stack.enter_async_context(ClientSession(read_stream, write_stream)),
-                timeout=self.init_timeout,
-            )
-
-            init_result = await asyncio.wait_for(
-                session.initialize(),
-                timeout=self.init_timeout,
-            )
-            logger.info(f"MCP Session initialized: {init_result}")
-
-            tools_result = await asyncio.wait_for(
-                session.list_tools(),
-                timeout=self.init_timeout,
-            )
-            self._discovered_tools = [
-                extract_tool_definition(t) for t in tools_result.tools
-            ]
+                tools_result = await session.list_tools()
+                self._discovered_tools = [
+                    extract_tool_definition(t) for t in tools_result.tools
+                ]
 
             self._exit_stack = exit_stack
             self.session = session
@@ -252,104 +320,323 @@ class MCPClientManager:
                 f"MCP Client ready. Discovered {len(self._discovered_tools)} tools."
             )
         except Exception as exc:
-            self._last_connection_error = str(exc)
+            self._last_connection_error = str(exc) or type(exc).__name__
             self._is_ready = False
             self.session = None
             self._start_timestamp = 0.0
             try:
-                await exit_stack.aclose()
+                async with asyncio.timeout(5.0):
+                    await exit_stack.aclose()
             except Exception:
                 pass
             logger.error(f"Failed to start/initialize MCP session: {exc}")
             raise RuntimeError(f"MCP server connection failed: {exc}") from exc
 
-    async def start(self) -> None:
-        """Spawn the MCP server child process and establish an MCP client session."""
-        async with self._lock:
-            await self._start_locked()
-
-    async def ensure_connected(self, force_restart: bool = False) -> None:
-        """Ensure an active MCP session with serialized bounded reconnection recovery."""
+    async def _ensure_connected_in_owner(self, force_restart: bool = False) -> None:
+        """Bounded serialized startup/reconnection executed strictly inside the owner task."""
         if not force_restart and self.is_connected:
             return
 
-        async with self._reconnect_lock:
-            if not force_restart and self.is_connected:
-                return
+        is_recovery = (
+            force_restart
+            or self._last_connection_error is not None
+            or self._exit_stack is not None
+        )
+        last_exc: Optional[Exception] = None
 
-            last_exc: Optional[Exception] = None
-            for attempt in range(1, self.max_reconnect_attempts + 1):
-                try:
-                    async with self._lock:
-                        if force_restart or not self.is_connected:
-                            is_recovery = (
-                                attempt > 1
-                                or force_restart
-                                or self._last_connection_error is not None
-                                or self._exit_stack is not None
-                            )
-                            if self._exit_stack is not None or self.session is not None:
-                                await self._cleanup_dead_session_locked(
-                                    self._last_connection_error or "Reconnecting dead session"
-                                )
-                            await self._start_locked()
-                            if is_recovery:
-                                self._reconnect_count += 1
-                    return
-                except Exception as exc:
-                    last_exc = exc
-                    logger.warning(f"MCP reconnect attempt {attempt}/{self.max_reconnect_attempts} failed: {exc}")
+        for attempt in range(1, self.max_reconnect_attempts + 1):
+            try:
+                if self._exit_stack is not None or self.session is not None:
+                    await self._cleanup_dead_session_in_owner(
+                        self._last_connection_error or "Reconnecting dead session"
+                    )
+                await self._start_in_owner()
+                if is_recovery or attempt > 1:
+                    self._reconnect_count += 1
+                return
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    f"MCP reconnect attempt {attempt}/{self.max_reconnect_attempts} failed: {exc}"
+                )
+                if attempt < self.max_reconnect_attempts:
                     await asyncio.sleep(0.1)
 
-            raise RuntimeError(
-                f"MCP server unavailable after {self.max_reconnect_attempts} connection attempt(s): {last_exc}"
-            )
+        raise RuntimeError(
+            f"MCP server connection failed after {self.max_reconnect_attempts} attempt(s): {last_exc}"
+        )
 
-    async def check_health(self) -> bool:
-        """Actively probe the MCP child session; detects unexpected subprocess exits immediately."""
+    async def _check_health_in_owner(self) -> bool:
+        """Actively ping the stdio MCP child inside the owner task."""
         if not self._is_ready or self.session is None:
             return False
+        try:
+            async with asyncio.timeout(self.ping_timeout):
+                await self.session.send_ping()
+            return True
+        except Exception as exc:
+            logger.error(f"MCP server health ping failed: {exc}")
+            await self._cleanup_dead_session_in_owner(f"MCP subprocess disconnected: {exc}")
+            return False
 
-        async with self._lock:
-            if not self._is_ready or self.session is None:
-                return False
+    async def _list_tools_in_owner(self) -> List[Dict[str, Any]]:
+        """Discover all MCP tools dynamically; recover once in-owner if subprocess exited."""
+        await self._ensure_connected_in_owner(force_restart=False)
+        assert self.session is not None
+        try:
+            async with asyncio.timeout(self.tool_timeout):
+                tools_result = await self.session.list_tools()
+            self._discovered_tools = [
+                extract_tool_definition(t) for t in tools_result.tools
+            ]
+            return copy.deepcopy(self._discovered_tools)
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.error(f"Error refreshing tools from MCP server: {exc}")
+            await self._cleanup_dead_session_in_owner(f"list_tools connection error: {exc}")
+
+        await self._ensure_connected_in_owner(force_restart=True)
+        return copy.deepcopy(self._discovered_tools)
+
+    async def _call_tool_in_owner(self, payload: Dict[str, Any]) -> MCPExecutionRecord:
+        """Execute a tool inside the owner task, never auto-retrying uncertain mutations."""
+        record: MCPExecutionRecord = payload["record"]
+        tool_name: str = payload["tool_name"]
+        arguments: Dict[str, Any] = payload["arguments"]
+        effective_timeout: float = payload["effective_timeout"]
+        dispatched = False
+
+        try:
+            await self._ensure_connected_in_owner(force_restart=False)
+            assert self.session is not None
+            dispatched = True
+            async with asyncio.timeout(effective_timeout):
+                result = await self.session.call_tool(tool_name, arguments)
+
+            record.end_time = time.perf_counter()
+            record.duration_ms = (record.end_time - record.start_time) * 1000.0
+
+            raw_text = ""
+            if getattr(result, "content", None):
+                raw_text = "\n".join(
+                    getattr(item, "text", str(item)) for item in result.content
+                )
+
             try:
-                await asyncio.wait_for(self.session.send_ping(), timeout=self.ping_timeout)
-                return True
-            except Exception as exc:
-                logger.error(f"MCP server health ping failed: {exc}")
-                await self._cleanup_dead_session_locked(f"MCP subprocess disconnected: {exc}")
-                return False
+                parsed_data: Any = json.loads(raw_text) if raw_text else {}
+            except Exception:
+                parsed_data = raw_text
+
+            sdk_is_error = bool(getattr(result, "is_error", False))
+            app_is_error = (
+                isinstance(parsed_data, dict) and parsed_data.get("success") is False
+            )
+            is_error = sdk_is_error or app_is_error
+
+            jsonrpc_resp = {
+                "jsonrpc": "2.0",
+                "id": record.request_id,
+                "result": {
+                    "content": [{"type": "text", "text": raw_text}],
+                    "isError": is_error,
+                },
+            }
+            record.jsonrpc_response = redact_sensitive_data(jsonrpc_resp)
+            record.parsed_result = redact_sensitive_data(parsed_data)
+
+            if is_error:
+                record.status = "error"
+                if isinstance(parsed_data, dict):
+                    record.error_type = parsed_data.get("error_type", "tool_error")
+                    record.error_message = parsed_data.get("error") or raw_text
+                else:
+                    record.error_type = "protocol_validation_error"
+                    record.error_message = raw_text or "MCP tool returned is_error=True"
+                record.add_step(
+                    "MCP Server Error Response",
+                    f"Server signalled error ({record.error_type}): {record.error_message}",
+                    record.jsonrpc_response,
+                )
+            else:
+                record.status = "success"
+                record.add_step(
+                    "MCP Server Execution & Response",
+                    f"Tool '{tool_name}' executed in {round(record.duration_ms, 2)}ms",
+                    record.jsonrpc_response,
+                )
+
+        except TimeoutError:
+            record.end_time = time.perf_counter()
+            record.duration_ms = (record.end_time - record.start_time) * 1000.0
+            record.status = "error"
+            record.error_type = "timeout_error"
+            record.error_message = (
+                f"Tool '{tool_name}' timed out after {effective_timeout}s. "
+                "Execution outcome is uncertain; not automatically retried."
+            )
+            record.jsonrpc_response = {
+                "jsonrpc": "2.0",
+                "id": record.request_id,
+                "error": {"code": -32001, "message": record.error_message},
+            }
+            record.add_step("Execution Timeout", record.error_message, record.jsonrpc_response)
+            logger.error(record.error_message)
+            await self._cleanup_dead_session_in_owner(record.error_message)
+
+        except Exception as exc:
+            record.end_time = time.perf_counter()
+            record.duration_ms = (record.end_time - record.start_time) * 1000.0
+            record.status = "error"
+            record.error_type = "connection_or_protocol_error"
+            note = (
+                " Execution outcome uncertain; not automatically retried."
+                if dispatched and tool_name in MUTATION_TOOLS
+                else ""
+            )
+            record.error_message = f"{exc}{note}"
+            record.jsonrpc_response = {
+                "jsonrpc": "2.0",
+                "id": record.request_id,
+                "error": {"code": -32603, "message": record.error_message},
+            }
+            record.add_step(
+                "Protocol Exception",
+                f"Exception communicating with MCP Server: {record.error_message}",
+                {"error": record.error_message},
+            )
+            logger.error(f"Error calling MCP tool {tool_name}: {record.error_message}")
+            if dispatched:
+                await self._cleanup_dead_session_in_owner(f"MCP transport failure: {exc}")
+
+        self._record_execution(record)
+        return record
+
+    async def _session_owner_loop(self) -> None:
+        """Dedicated long-lived task that owns all AsyncExitStack / AnyIO MCP operations."""
+        assert self._cmd_queue is not None
+        try:
+            while True:
+                op, payload, fut = await self._cmd_queue.get()
+                try:
+                    if op == "STOP":
+                        await self._cleanup_dead_session_in_owner(
+                            "Stopped cleanly", clear_error=True
+                        )
+                        if not fut.done():
+                            fut.set_result(None)
+                        self._cmd_queue.task_done()
+                        break
+
+                    if fut.cancelled() or fut.done():
+                        logger.info(f"Skipping cancelled MCP command '{op}' before execution.")
+                        self._cmd_queue.task_done()
+                        continue
+
+                    if op == "START":
+                        force = bool(payload)
+                        try:
+                            await self._ensure_connected_in_owner(force_restart=force)
+                            if not fut.done():
+                                fut.set_result(None)
+                        except Exception as exc:
+                            if not fut.done():
+                                fut.set_exception(exc)
+                            # Avoid leaving an idle orphaned task if initial connection failed
+                            if self._exit_stack is None and not self._is_ready and self._cmd_queue.empty():
+                                self._cmd_queue.task_done()
+                                break
+                        self._cmd_queue.task_done()
+                        continue
+
+                    if op == "CHECK_HEALTH":
+                        res = await self._check_health_in_owner()
+                        if not fut.done():
+                            fut.set_result(res)
+                        self._cmd_queue.task_done()
+                        continue
+
+                    if op == "LIST_TOOLS":
+                        try:
+                            tools = await self._list_tools_in_owner()
+                            if not fut.done():
+                                fut.set_result(tools)
+                        except Exception as exc:
+                            if not fut.done():
+                                fut.set_exception(exc)
+                        self._cmd_queue.task_done()
+                        continue
+
+                    if op == "CALL_TOOL":
+                        rec = await self._call_tool_in_owner(payload)
+                        if not fut.done():
+                            fut.set_result(rec)
+                        # Clean exit if injected unit-test fake_session failed with no real stack
+                        if self._exit_stack is None and not self._is_ready and self._cmd_queue.empty():
+                            self._cmd_queue.task_done()
+                            break
+                        self._cmd_queue.task_done()
+                        continue
+
+                    if not fut.done():
+                        fut.set_exception(ValueError(f"Unknown MCP owner op '{op}'"))
+                    self._cmd_queue.task_done()
+
+                except Exception as exc:
+                    if not fut.done():
+                        fut.set_exception(exc)
+                    try:
+                        self._cmd_queue.task_done()
+                    except ValueError:
+                        pass
+        finally:
+            while not self._cmd_queue.empty():
+                try:
+                    _, _, leftover_fut = self._cmd_queue.get_nowait()
+                    if not leftover_fut.done():
+                        leftover_fut.set_exception(RuntimeError("MCP session owner shut down."))
+                    self._cmd_queue.task_done()
+                except Exception:
+                    break
+            if self._exit_stack is not None or self.session is not None:
+                await self._cleanup_dead_session_in_owner("Owner loop exited")
+
+    async def start(self) -> None:
+        """Spawn the MCP server child process inside the dedicated owner task."""
+        await self._submit_command("START", payload=False)
+
+    async def ensure_connected(self, force_restart: bool = False) -> None:
+        """Ensure an active MCP session via the serialized owner task."""
+        if not force_restart and self.is_connected:
+            return
+        await self._submit_command("START", payload=force_restart)
+
+    async def check_health(self) -> bool:
+        """Actively probe the MCP child session via the owning task."""
+        if not self._is_ready or self.session is None:
+            return False
+        if self._owner_task is None or self._owner_task.done():
+            # Support mocked unit tests that assign .session without launching the owner loop
+            if self._exit_stack is None:
+                try:
+                    async with asyncio.timeout(self.ping_timeout):
+                        await self.session.send_ping()
+                    return True
+                except Exception as exc:
+                    self._is_ready = False
+                    self._last_connection_error = f"MCP subprocess disconnected: {exc}"
+                    self.session = None
+                    return False
+        return bool(await self._submit_command("CHECK_HEALTH"))
 
     async def recover(self) -> List[Dict[str, Any]]:
-        """Explicitly clean up any failed session and restart the MCP subprocess + tool catalog."""
-        await self.ensure_connected(force_restart=True)
+        """Force recovery of the MCP subprocess + refresh tool catalog safely."""
+        await self._submit_command("START", payload=True)
         return copy.deepcopy(self._discovered_tools)
 
     async def list_tools(self) -> List[Dict[str, Any]]:
-        """Retrieve all registered MCP tools dynamically, recovering cleanly if session died."""
-        await self.ensure_connected()
-
-        async with self._lock:
-            assert self.session is not None
-            try:
-                tools_result = await asyncio.wait_for(
-                    self.session.list_tools(),
-                    timeout=self.tool_timeout,
-                )
-                self._discovered_tools = [
-                    extract_tool_definition(t) for t in tools_result.tools
-                ]
-                return copy.deepcopy(self._discovered_tools)
-            except ValueError:
-                raise
-            except Exception as exc:
-                logger.error(f"Error refreshing tools from MCP server: {exc}")
-                await self._cleanup_dead_session_locked(f"list_tools connection error: {exc}")
-
-        # Single bounded reconnect + refresh attempt if transport died unexpectedly
-        await self.ensure_connected(force_restart=True)
-        return copy.deepcopy(self._discovered_tools)
+        """Retrieve all registered MCP tools dynamically, recovering safely via owner task."""
+        return await self._submit_command("LIST_TOOLS")
 
     async def call_tool(
         self,
@@ -359,12 +646,9 @@ class MCPClientManager:
         intent: str = "",
         mode: str = "manual",
         timeout_seconds: Optional[float] = None,
+        session_id: Optional[str] = None,
     ) -> MCPExecutionRecord:
-        """Execute a tool via MCP stdio with telemetry capture.
-
-        Timed-out or mid-flight failed calls are NEVER automatically retried so
-        uncertain mutations cannot execute twice.
-        """
+        """Execute a tool via the dedicated MCP session owner with full telemetry capture."""
         execution_id = f"exec_{uuid.uuid4().hex[:12]}"
         self._request_counter += 1
         req_id = self._request_counter
@@ -377,6 +661,7 @@ class MCPClientManager:
             user_request=user_request or f"Manual call to {tool_name}",
             intent=intent or f"EXECUTE_{tool_name.upper()}",
             mode=mode,
+            session_id=session_id,
         )
 
         record.add_step(
@@ -414,133 +699,41 @@ class MCPClientManager:
         )
 
         effective_timeout = timeout_seconds if timeout_seconds is not None else self.tool_timeout
-        dispatched = False
-
-        try:
-            await self.ensure_connected()
-
-            async with self._lock:
-                assert self.session is not None
-                dispatched = True
-                result = await asyncio.wait_for(
-                    self.session.call_tool(tool_name, arguments),
-                    timeout=effective_timeout,
-                )
-                record.end_time = time.perf_counter()
-                record.duration_ms = (record.end_time - record.start_time) * 1000.0
-
-                raw_text = ""
-                if getattr(result, "content", None):
-                    raw_text = "\n".join(
-                        getattr(item, "text", str(item)) for item in result.content
-                    )
-
-                try:
-                    parsed_data: Any = json.loads(raw_text) if raw_text else {}
-                except Exception:
-                    parsed_data = raw_text
-
-                sdk_is_error = bool(getattr(result, "is_error", False))
-                app_is_error = (
-                    isinstance(parsed_data, dict) and parsed_data.get("success") is False
-                )
-                is_error = sdk_is_error or app_is_error
-
-                jsonrpc_resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": raw_text}],
-                        "isError": is_error,
-                    },
-                }
-                record.jsonrpc_response = redact_sensitive_data(jsonrpc_resp)
-                record.parsed_result = redact_sensitive_data(parsed_data)
-
-                if is_error:
-                    record.status = "error"
-                    if isinstance(parsed_data, dict):
-                        record.error_type = parsed_data.get("error_type", "tool_error")
-                        record.error_message = parsed_data.get("error") or raw_text
-                    else:
-                        record.error_type = "protocol_validation_error"
-                        record.error_message = raw_text or "MCP tool returned is_error=True"
-                    record.add_step(
-                        "MCP Server Error Response",
-                        f"Server signalled error ({record.error_type}): {record.error_message}",
-                        record.jsonrpc_response,
-                    )
-                else:
-                    record.status = "success"
-                    record.add_step(
-                        "MCP Server Execution & Response",
-                        f"Tool '{tool_name}' executed in {round(record.duration_ms, 2)}ms",
-                        record.jsonrpc_response,
-                    )
-
-        except asyncio.TimeoutError:
-            record.end_time = time.perf_counter()
-            record.duration_ms = (record.end_time - record.start_time) * 1000.0
-            record.status = "error"
-            record.error_type = "timeout_error"
-            record.error_message = (
-                f"Tool '{tool_name}' timed out after {effective_timeout}s. "
-                "Execution outcome is uncertain; not automatically retried."
-            )
-            record.jsonrpc_response = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32001, "message": record.error_message},
-            }
-            record.add_step("Execution Timeout", record.error_message, record.jsonrpc_response)
-            logger.error(record.error_message)
-            # Clean up potentially wedged pipe after timeout
-            async with self._lock:
-                await self._cleanup_dead_session_locked(record.error_message)
-
-        except Exception as exc:
-            record.end_time = time.perf_counter()
-            record.duration_ms = (record.end_time - record.start_time) * 1000.0
-            record.status = "error"
-            record.error_type = "connection_or_protocol_error"
-            note = (
-                " Execution outcome uncertain; not automatically retried."
-                if dispatched and tool_name in MUTATION_TOOLS
-                else ""
-            )
-            record.error_message = f"{exc}{note}"
-            record.jsonrpc_response = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32603, "message": record.error_message},
-            }
-            record.add_step(
-                "Protocol Exception",
-                f"Exception communicating with MCP Server: {record.error_message}",
-                {"error": record.error_message},
-            )
-            logger.error(f"Error calling MCP tool {tool_name}: {record.error_message}")
-            if dispatched:
-                async with self._lock:
-                    await self._cleanup_dead_session_locked(f"MCP transport failure: {exc}")
-
-        self._record_execution(record)
-        return record
+        payload = {
+            "record": record,
+            "tool_name": tool_name,
+            "arguments": arguments,
+            "effective_timeout": effective_timeout,
+        }
+        return await self._submit_command("CALL_TOOL", payload=payload)
 
     def _record_execution(self, record: MCPExecutionRecord) -> None:
         self._executions.append(record)
         if len(self._executions) > EXECUTION_HISTORY_LIMIT:
             self._executions.pop(0)
 
-    def get_executions(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Retrieve recent execution history."""
-        records = reversed(self._executions[-limit:])
-        return [r.to_dict() for r in records]
+    def get_executions(
+        self,
+        limit: int = 50,
+        session_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve recent execution history filtered strictly to a caller's session when provided."""
+        if session_id is not None:
+            filtered = [r for r in self._executions if r.session_id == session_id]
+        else:
+            filtered = list(self._executions)
+        return [r.to_dict() for r in reversed(filtered[-limit:])]
 
-    def get_execution_by_id(self, execution_id: str) -> Optional[Dict[str, Any]]:
-        """Find a single execution trace by its unique ID."""
+    def get_execution_by_id(
+        self,
+        execution_id: str,
+        session_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Find a single execution trace by ID, enforcing session ownership when supplied."""
         for rec in reversed(self._executions):
             if rec.execution_id == execution_id:
+                if session_id is not None and rec.session_id != session_id:
+                    return None
                 return rec.to_dict()
         return None
 
@@ -566,20 +759,38 @@ class MCPClientManager:
         }
 
     async def stop(self) -> None:
-        """Gracefully close client session and terminate server process."""
-        async with self._lock:
-            if self._exit_stack:
-                logger.info("Stopping stdio MCP client manager...")
+        """Gracefully signal the dedicated owner task to close stdio transport and exit."""
+        task = self._owner_task
+        queue = self._cmd_queue
+        loop = self._owner_loop
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if task is not None and not task.done() and queue is not None and loop is running_loop:
+            fut = loop.create_future()
+            await queue.put(("STOP", None, fut))
+            try:
+                async with asyncio.timeout(10.0):
+                    await fut
+                    await task
+            except Exception as exc:
+                logger.warning(f"MCP owner task shutdown exceeded timeout or failed: {exc}")
+                task.cancel()
                 try:
-                    await self._exit_stack.aclose()
-                except Exception as exc:
-                    logger.warning(f"Error closing MCP client exit stack: {exc}")
-                finally:
-                    self._exit_stack = None
-                    self.session = None
-                    self._is_ready = False
-                    self._start_timestamp = 0.0
-                    logger.info("MCP Client manager stopped successfully.")
+                    await task
+                except BaseException:
+                    pass
+        else:
+            self._is_ready = False
+            self.session = None
+            self._exit_stack = None
+            self._start_timestamp = 0.0
+
+        self._owner_task = None
+        self._owner_loop = None
+        self._cmd_queue = None
 
 
 # Global singleton client manager

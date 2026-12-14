@@ -164,11 +164,21 @@ def test_browser_end_to_end_ui_and_mcp_workflows(tmp_path):
                 page.get_by_role("button", name="Send").click()
                 page.get_by_text("list_tasks").first.wait_for(timeout=10000)
 
-                # 8. Settings view shows ALLOW_DEMO_RESET=false, no partial keys, requires admin token
+                # 8. Settings & Database Explorer require MCP_ADMIN_TOKEN before exposing data
+                page.get_by_role("button", name="Database Explorer").click()
+                page.get_by_text("Protected Database Explorer").wait_for(timeout=5000)
+
                 page.get_by_role("button", name="Settings").click()
-                page.get_by_text("Disabled (ALLOW_DEMO_RESET=false)").wait_for(timeout=5000)
+                page.get_by_text("Locked (ALLOW_DEMO_RESET=false default)").wait_for(timeout=5000)
                 page.get_by_role("button", name="Save Configuration").click()
                 page.get_by_text("Admin token (MCP_ADMIN_TOKEN) is required").wait_for(timeout=5000)
+
+                # Unlock Settings with valid MCP_ADMIN_TOKEN and verify Database Explorer works
+                page.get_by_placeholder("Paste MCP_ADMIN_TOKEN").fill(admin_token)
+                page.get_by_role("button", name="Unlock Settings").click()
+                page.get_by_text("Disabled (ALLOW_DEMO_RESET=false)").wait_for(timeout=10000)
+                page.get_by_role("button", name="Database Explorer").click()
+                page.get_by_text("Provision staging Kubernetes cluster").wait_for(timeout=10000)
             finally:
                 browser.close()
     finally:

@@ -57,7 +57,7 @@ async def create_or_refresh_session(request: Request, response: Response):
 
 @router.get("/health")
 async def get_system_health():
-    """Return active health status of both the FastAPI bridge and MCP subprocess."""
+    """Return active liveness/readiness status without leaking filesystem paths or secrets."""
     mcp_alive = await mcp_manager.check_health()
     return {
         "status": "healthy" if mcp_alive else "degraded",
@@ -66,11 +66,10 @@ async def get_system_health():
         "mcp_server_connected": mcp_alive,
         "mcp_server_pid": mcp_manager.server_pid,
         "mcp_server_pid_status": mcp_manager.server_pid_status,
-        "last_connection_error": mcp_manager.last_connection_error,
+        "last_error_recorded": bool(mcp_manager.last_connection_error),
         "reconnect_count": mcp_manager.reconnect_count,
         "uptime_seconds": mcp_manager.uptime_seconds,
         "database_exists": bridge_config.DB_PATH.exists(),
-        "database_path": str(bridge_config.DB_PATH),
         "allow_demo_reset": _is_demo_reset_enabled(),
         "security_scope": "local_single_user",
     }
@@ -80,7 +79,7 @@ def _is_demo_reset_enabled() -> bool:
     return os.getenv("ALLOW_DEMO_RESET", "false").strip().lower() == "true"
 
 
-@router.get("/metrics")
+@router.get("/metrics", dependencies=[Depends(require_admin_auth)])
 async def get_dashboard_metrics():
     """Return live dashboard statistics gathered from the database and MCP telemetry."""
     mcp_alive = await mcp_manager.check_health()
@@ -128,7 +127,7 @@ async def get_dashboard_metrics():
     }
 
 
-@router.get("/settings")
+@router.get("/settings", dependencies=[Depends(require_admin_auth)])
 async def get_settings():
     """Return non-sensitive runtime configuration indicators without exposing any key characters."""
     has_key = orchestrator.live_provider.has_api_key

@@ -79,6 +79,7 @@ async def execute_tool(
             user_request=f"Manual execution of {payload.tool_name}",
             intent="MANUAL_EXECUTION",
             mode="manual",
+            session_id=session.session_id,
         )
         return {
             "execution": record.to_dict(),

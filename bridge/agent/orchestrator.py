@@ -581,6 +581,7 @@ class AgentOrchestrator:
                 user_request=user_message,
                 intent=f"STEP_{step_idx + 1}_{tc.name.upper()}",
                 mode="live_ai",
+                session_id=session_id,
             )
             executed_records.append(record.to_dict())
 
@@ -677,6 +678,7 @@ class AgentOrchestrator:
             user_request=user_message,
             intent=f"OFFLINE_{tool_name.upper()}",
             mode="offline",
+            session_id=session_id,
         )
         response_text = self._format_deterministic_response(
             tool_name, cleaned_args, execution_record.parsed_result
@@ -849,6 +851,7 @@ class AgentOrchestrator:
             user_request=pending.user_request,
             intent=pending.intent,
             mode=pending.mode,
+            session_id=pending.session_id,
         )
         rec_dict = exec_record.to_dict()
         await approval_manager.finalize_execution(

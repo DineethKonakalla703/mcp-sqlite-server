@@ -1,11 +1,11 @@
 # Testing and Evaluation Report
 
-**Verification Date:** 13 December 2026
+**Verification Date:** 14 December 2026
 **Environment:** Windows (Python 3.12.10, `mcp==2.3.0`, `mcp-types==2.3.0`, `pydantic==2.13.5`, `fastapi==0.165.0`, `pytest==9.1.1`, `coverage==7.17.3`, `playwright==1.66.0`, React `19.3.1` / Vite `8.3.8`)
 
 ---
 
-## 1. Automated Test Suite Summary (133 Passed, 0 Failed, 0 Skipped)
+## 1. Automated Test Suite Summary (137 Passed, 0 Failed, 0 Skipped)
 
 Every test uses isolated temporary SQLite databases (`tmp_path`) so production `data/tasks.db` is never altered.
 
@@ -18,18 +18,19 @@ Every test uses isolated temporary SQLite databases (`tmp_path`) so production `
 | **AI Agent & Provider Integration** | `tests/test_agent_ai_client.py` | **Mocked LLM tests** covering OpenAI & Anthropic schema conversion, malformed JSON rejection, multi-tool calls, multi-step pause/resume, unknown tools, repeated-call guard, max steps, redaction |
 | **FastAPI Bridge & Write Approvals** | `tests/test_bridge_api.py`, `tests/test_approvals_and_security.py` | FastAPI `TestClient` + live stdio MCP: 16 `/api/*` operations (15 paths), `HttpOnly` cookie + CSRF + `MCP_ADMIN_TOKEN`, CORS, `Host` header validation, pagination counts, bypass/replay/expiry/cross-session blocks |
 | **Audit Rectification Regressions (F1–F9)** | `tests/test_audit_rectifications_f1_f9.py` | Real stdio schema discovery on `mcp==2.3.0`, provider isolation & switching, credential forwarding & `302` redirect block, live MCP subprocess kill & `send_ping()` recovery, no uncertain write retry, multi-tool cancellation results, approval-resumed execution caps, full secret redaction |
-| **Headless Browser E2E** | `tests/test_browser_playwright.py` | Playwright + headless Chrome driving built React SPA against live Uvicorn + stdio MCP: Overview, 8 Tool Explorer schemas & enum selects, `get_task` read, pending confirmation state, approve vs reject DB checks, AI Chat, and Settings admin/reset guards |
+| **Targeted Audit Fixes (D1, D4, D8)** | `tests/test_d1_d4_d8_fixes.py` | Live Uvicorn + stdio child kill -> degraded -> concurrent serialized single-child recovery -> healthy -> graceful shutdown (no cross-task cancel scope errors), `claude-sonnet-5-5` default check, session trace isolation & admin-auth enforcement on `/api/database/*`, `/api/system/settings`, `/api/system/metrics`, plus child env secret stripping |
+| **Headless Browser E2E** | `tests/test_browser_playwright.py` | Playwright + headless Chrome driving built React SPA against live Uvicorn + stdio MCP: Overview, 8 Tool Explorer schemas & enum selects, `get_task` read, pending confirmation state, approve vs reject DB checks, AI Chat, Database Explorer & Settings admin unlock/guards |
 
 ---
 
 ## 2. Measured Code Coverage (`coverage.py json`, Tests & Scripts Excluded)
 
-> *Note on methodology:* Statement and branch percentages are computed strictly from `python -m coverage json` (`covered_lines / num_statements` and `covered_branches / num_branches`), fixing a prior manual calculation error that subtracted only partial branches (`BrPart`) rather than total missed branches (`missing_branches = 182`, `num_partial_branches = 140`). Verified on Windows (`Python 3.12.10`); Python 3.13 compatibility is not claimed for the rectified codebase as it was not executed here.
+> *Note on methodology:* Statement and branch percentages are computed strictly from `python -m coverage json` (`covered_lines / num_statements` and `covered_branches / num_branches`), fixing a prior manual calculation error that subtracted only partial branches (`BrPart`) rather than total missed branches (`missing_branches = 199`, `num_partial_branches = 147`). Verified on Windows (`Python 3.12.10`); Python 3.13 is not installed locally and was not executed for this revision.
 
 | Coverage Scope | Command | Statements | Statement % | Branches | Branch % | Combined |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Core MCP Server (`server.py`, `src/`)** | `coverage run --branch --source=server,src,bridge,config -m pytest -v` (filtered) | 444 / 478 | **92.89%** | 71 / 80 | **88.75%** | — |
-| **Full Production Code (`server.py`, `src/`, `bridge/`, `config.py`)** | `coverage run --branch --source=server,src,bridge,config -m pytest -v` | 1,892 / 2,189 | **86.43%** | 426 / 608 | **70.07%** | **82.87%** |
+| **Full Production Code (`server.py`, `src/`, `bridge/`, `config.py`)** | `coverage run --branch --source=server,src,bridge,config -m pytest -v` | 2,004 / 2,342 | **85.57%** | 465 / 664 | **70.03%** | **82.14%** |
 
 ### Per-Module Statement Coverage Highlights
 - `src/tools.py`: 54 stmts (`100.0%` stmts, `98%` combined)
@@ -37,17 +38,15 @@ Every test uses isolated temporary SQLite databases (`tmp_path`) so production `
 - `src/validation.py`: 80 stmts (`93.8%` stmts, `93%` combined)
 - `src/database.py`: 157 stmts (`87.3%` stmts, `88%` combined)
 - `server.py`: 73 stmts (`89.0%` stmts, `87%` combined)
-- `bridge/mcp_client.py`: 299 stmts (`89%` comb.), `bridge/approvals.py`: 146 stmts (`84%` comb.), `bridge/auth.py`: 63 stmts (`91%` comb.), `bridge/security.py`: 71 stmts (`86%` comb.)
-- `bridge/agent/`: `intent_matcher.py` (`68%`), `llm_provider.py` (`76%`), `orchestrator.py` (`73%`)
-- `bridge/routes/`: `inspector.py` (`100%`), `tools.py` (`91%`), `system.py` (`88%`), `database.py` (`84%`), `chat.py` (`83%`), `approvals.py` (`81%`)
+- `bridge/mcp_client.py`: single-owner stdio task + minimal env; `bridge/approvals.py`: session-bound confirmation; `bridge/auth.py`: signed cookie + CSRF + admin auth
 
 ---
 
 ## 3. Frontend & Docker Verification
 
-- **React Production Build (`cd frontend && npm run build`):** Passed cleanly (`2.52s`, generated `dist/index.html`, CSS, and JS bundles).
+- **React Production Build (`cd frontend && npm run build`):** Passed cleanly (`1.58s`, generated `dist/index.html`, CSS, and JS bundles).
 - **Linter (`cd frontend && npm run lint`):** `0` errors, `17` harmless unused-import (`no-unused-vars`) warnings remaining.
-- **Browser Automation (`tests/test_browser_playwright.py`):** Passed in `36.53s` using headless Chrome against live Uvicorn + built React SPA + stdio MCP.
+- **Browser Automation (`tests/test_browser_playwright.py`):** Passed using headless Chrome against live Uvicorn + built React SPA + stdio MCP (1 Pytest test covering 8 UI/MCP flows).
 - **Docker:** `Dockerfile`, `docker-compose.yml` (`127.0.0.1:8000:8000`, `ALLOW_DEMO_RESET=false`), and `.dockerignore` updated in workspace; container build/run **not yet verified** locally because Docker Desktop engine was not running.
 
 ---

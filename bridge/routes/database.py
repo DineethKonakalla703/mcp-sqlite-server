@@ -1,13 +1,18 @@
-"""Safe, read-only Database Explorer endpoints."""
+"""Safe, admin-authorized read-only Database Explorer endpoints."""
 
 import sqlite3
 from typing import Any, List, Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
+from bridge.auth import require_admin_auth
 from bridge.config import DB_PATH
 from src.database import escape_like_pattern
 
-router = APIRouter(prefix="/api/database", tags=["database"])
+router = APIRouter(
+    prefix="/api/database",
+    tags=["database"],
+    dependencies=[Depends(require_admin_auth)],
+)
 
 ALLOWED_TABLES = {"tasks", "projects", "task_projects"}
 
@@ -26,7 +31,7 @@ def get_readonly_connection() -> sqlite3.Connection:
 async def get_database_overview():
     """Return database schema structure, table names, and record counts."""
     if not DB_PATH.exists():
-        return {"tables": {}, "db_path": str(DB_PATH)}
+        return {"tables": {}, "db_path": DB_PATH.name}
 
     conn: Optional[sqlite3.Connection] = None
     try:
@@ -70,7 +75,7 @@ async def get_database_overview():
                 "foreign_keys": fks,
             }
 
-        return {"tables": tables_data, "db_path": str(DB_PATH)}
+        return {"tables": tables_data, "db_path": DB_PATH.name}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Database query error: {exc}")
     finally:

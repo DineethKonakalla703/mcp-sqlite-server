@@ -121,7 +121,7 @@ async def test_bridge_lifecycle_and_endpoints(isolated_bridge, monkeypatch):
         assert chat_data["mode"] == "offline"
         assert chat_data["execution"]["status"] == "success"
 
-        # 6. Execution Inspector & Telemetry
+        # 6. Execution Inspector & Telemetry (Session-isolated)
         res = await client.get("/api/inspector/executions")
         assert res.status_code == 200
         insp_data = res.json()
@@ -136,31 +136,35 @@ async def test_bridge_lifecycle_and_endpoints(isolated_bridge, monkeypatch):
         missing_detail = await client.get("/api/inspector/executions/exec_does_not_exist")
         assert missing_detail.status_code == 404
 
-        # 7. Database Overview & Filtered Pagination Counts
-        res = await client.get("/api/database/overview")
+        # 7. Database Overview & Filtered Pagination Counts (Requires MCP_ADMIN_TOKEN; session cookie insufficient)
+        assert (await client.get("/api/database/overview")).status_code == 401
+        assert (await client.get("/api/database/tables/tasks")).status_code == 401
+
+        res = await client.get("/api/database/overview", headers=admin_headers)
         assert res.status_code == 200
         db_data = res.json()
         assert "tasks" in db_data["tables"]
         assert "projects" in db_data["tables"]
 
-        res_tasks = await client.get("/api/database/tables/tasks?limit=5")
+        res_tasks = await client.get("/api/database/tables/tasks?limit=5", headers=admin_headers)
         assert res_tasks.status_code == 200
         assert len(res_tasks.json()["rows"]) <= 5
 
-        res_proj_filtered = await client.get("/api/database/tables/projects?search=Cloud")
+        res_proj_filtered = await client.get("/api/database/tables/projects?search=Cloud", headers=admin_headers)
         assert res_proj_filtered.status_code == 200
         proj_json = res_proj_filtered.json()
         assert proj_json["total"] == 1
         assert len(proj_json["rows"]) == 1
 
-        res_bad_table = await client.get("/api/database/tables/sqlite_master")
+        res_bad_table = await client.get("/api/database/tables/sqlite_master", headers=admin_headers)
         assert res_bad_table.status_code == 400
 
-        res_tp = await client.get("/api/database/tables/task_projects?search=Cloud")
+        res_tp = await client.get("/api/database/tables/task_projects?search=Cloud", headers=admin_headers)
         assert res_tp.status_code == 200
         assert res_tp.json()["total"] == len(res_tp.json()["rows"])
 
-        # 8. Settings require admin auth; read-only GET exposes no partial key characters
+        # 8. Settings GET & POST require admin auth; read exposes no partial key characters
+        assert (await client.get("/api/system/settings")).status_code == 401
         res_unauth_set = await client.post(
             "/api/system/settings",
             json={"mode": "live_ai", "llm_base_url": "http://localhost:11434/v1"},
@@ -178,7 +182,7 @@ async def test_bridge_lifecycle_and_endpoints(isolated_bridge, monkeypatch):
             },
         )
         assert res_set.status_code == 200
-        cur_settings = (await client.get("/api/system/settings")).json()
+        cur_settings = (await client.get("/api/system/settings", headers=admin_headers)).json()
         assert "masked_api_key" not in cur_settings
         assert cur_settings["llm_endpoint_configured"] is True
         assert cur_settings["llm_api_key_set"] is False
@@ -216,11 +220,12 @@ async def test_bridge_lifecycle_and_endpoints(isolated_bridge, monkeypatch):
         assert res_reset_yes.status_code == 200
         assert res_reset_yes.json()["success"] is True
 
-        # 10. Chat request validation & metrics
+        # 10. Chat request validation & admin-protected metrics
         res_empty = await client.post("/api/chat", headers=csrf_headers, json={"message": "   "})
         assert res_empty.status_code == 400
 
-        res_metrics = await client.get("/api/system/metrics")
+        assert (await client.get("/api/system/metrics")).status_code == 401
+        res_metrics = await client.get("/api/system/metrics", headers=admin_headers)
         assert res_metrics.status_code == 200
         assert res_metrics.json()["registered_tools_count"] == 8
 

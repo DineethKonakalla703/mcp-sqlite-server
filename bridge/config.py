@@ -80,7 +80,7 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, object]] = {
     },
     "anthropic": {
         "base_url": "https://api.anthropic.com/v1",
-        "model": "claude-sonnet-4-20250514",
+        "model": "claude-sonnet-5-5",
         "requires_key": True,
         "allowed_hosts": ("api.anthropic.com",),
     },
